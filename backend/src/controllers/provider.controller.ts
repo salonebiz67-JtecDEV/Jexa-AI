@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { AIProviderRegistry } from '../../../ai/providers/registry';
-import { isTtsModel, scrubSecretsAndUrls } from '../../../shared/types/provider';
+import { scrubSecretsAndUrls, validateModelForRole } from '../../../shared/types/provider';
 import { getInMemoryBrainProfile, updateInMemoryBrainProfile } from './brain.controller';
 import { SecurityAuditService } from '../services/security-audit.service';
 import { isOwnerAuthEnforced } from '../middleware/auth.middleware';
@@ -18,7 +18,9 @@ export class ProviderController {
         'gemini',
         profile.selectedTextModel,
         profile.selectedBackupModel,
-        profile.selectedVoiceModel
+        profile.selectedVoiceModel,
+        profile.backupEnabled,
+        profile.selectedLiveModel
       );
 
       res.status(200).json({
@@ -29,6 +31,7 @@ export class ProviderController {
             provider: status.textProvider.type,
             model: status.textProvider.model,
             backupModel: status.textProvider.backupModel,
+            backupEnabled: Boolean(status.textProvider.backupEnabled),
             configured: status.textProvider.isConfigured,
             status: status.textProvider.status,
             error: isOwner ? status.textProvider.lastError : undefined,
@@ -36,6 +39,7 @@ export class ProviderController {
           voice: {
             provider: status.voiceProvider.type,
             model: status.voiceProvider.model,
+            liveModel: status.voiceProvider.liveModel || '',
             configured: status.voiceProvider.isConfigured,
             status: status.voiceProvider.status,
             voiceId: profile.voiceSettings?.voiceId || status.voiceProvider.voiceId,
@@ -64,42 +68,48 @@ export class ProviderController {
 
   public static async selectProviders(req: Request, res: Response): Promise<void> {
     try {
-      const textModel: string | undefined =
-        typeof req.body?.textModel === 'string' && req.body.textModel.trim()
-          ? req.body.textModel.trim()
-          : undefined;
-      const backupModel: string | undefined =
-        typeof req.body?.backupModel === 'string' && req.body.backupModel.trim()
-          ? req.body.backupModel.trim()
-          : undefined;
-      const voiceModel: string | undefined =
-        typeof req.body?.voiceModel === 'string' && req.body.voiceModel.trim()
-          ? req.body.voiceModel.trim()
-          : undefined;
+      const hasTextModel = req.body?.textModel !== undefined;
+      const hasBackupModel = req.body?.backupModel !== undefined;
+      const hasBackupEnabled = req.body?.backupEnabled !== undefined;
+      const hasVoiceModel = req.body?.voiceModel !== undefined;
+      const hasLiveModel = req.body?.liveModel !== undefined;
+
+      const textModel = typeof req.body?.textModel === 'string' ? req.body.textModel.trim() : '';
+      const backupModel = typeof req.body?.backupModel === 'string' ? req.body.backupModel.trim() : '';
+      const voiceModel = typeof req.body?.voiceModel === 'string' ? req.body.voiceModel.trim() : '';
+      const liveModel = typeof req.body?.liveModel === 'string' ? req.body.liveModel.trim() : '';
       const theme: any = req.body?.theme;
 
-      if (textModel && isTtsModel(textModel)) {
-        res.status(400).json({
-          success: false,
-          error: `Voice/TTS model '${textModel}' cannot be used as the chat model.`,
-        });
-        return;
+      if (hasTextModel && textModel) {
+        const check = validateModelForRole(textModel, 'chat');
+        if (!check.valid) {
+          res.status(400).json({ success: false, code: check.code, error: check.error });
+          return;
+        }
       }
 
-      if (backupModel && isTtsModel(backupModel)) {
-        res.status(400).json({
-          success: false,
-          error: `Voice/TTS model '${backupModel}' cannot be used as the backup chat model.`,
-        });
-        return;
+      if (hasBackupModel && backupModel) {
+        const check = validateModelForRole(backupModel, 'backup');
+        if (!check.valid) {
+          res.status(400).json({ success: false, code: check.code, error: check.error });
+          return;
+        }
       }
 
-      if (voiceModel && !isTtsModel(voiceModel)) {
-        res.status(400).json({
-          success: false,
-          error: `Chat model '${voiceModel}' cannot be used for voice. Select a TTS voice model.`,
-        });
-        return;
+      if (hasVoiceModel && voiceModel) {
+        const check = validateModelForRole(voiceModel, 'tts');
+        if (!check.valid) {
+          res.status(400).json({ success: false, code: check.code, error: check.error });
+          return;
+        }
+      }
+
+      if (hasLiveModel && liveModel) {
+        const check = validateModelForRole(liveModel, 'live');
+        if (!check.valid) {
+          res.status(400).json({ success: false, code: check.code, error: check.error });
+          return;
+        }
       }
 
       const registry = AIProviderRegistry.getInstance();
@@ -107,17 +117,24 @@ export class ProviderController {
       registry.setDefaultTextType(activeTextType);
       registry.setDefaultVoiceType('gemini');
       registry.setSelectedModels({
-        ...(textModel ? { textModel } : {}),
-        ...(backupModel ? { backupModel } : {}),
-        ...(voiceModel ? { voiceModel } : {}),
+        ...(hasTextModel ? { textModel } : {}),
+        ...(hasBackupModel ? { backupModel } : {}),
+        ...(hasBackupEnabled ? { backupEnabled: Boolean(req.body.backupEnabled) } : {}),
+        ...(hasVoiceModel ? { voiceModel } : {}),
+        ...(hasLiveModel ? { liveModel } : {}),
       });
 
       const updated = updateInMemoryBrainProfile({
         selectedTextProvider: activeTextType,
         selectedVoiceProvider: 'gemini',
-        ...(textModel ? { selectedTextModel: textModel } : {}),
-        ...(backupModel ? { selectedBackupModel: backupModel } : {}),
-        ...(voiceModel ? { selectedVoiceModel: voiceModel } : {}),
+        ...(hasTextModel ? { selectedTextModel: textModel } : {}),
+        ...(hasBackupModel ? { selectedBackupModel: backupModel } : {}),
+        ...(hasBackupEnabled ? { backupEnabled: Boolean(req.body.backupEnabled) } : {}),
+        ...(hasVoiceModel ? { selectedVoiceModel: voiceModel } : {}),
+        ...(hasLiveModel ? { selectedLiveModel: liveModel } : {}),
+        ...(hasTextModel || hasBackupModel || hasBackupEnabled || hasVoiceModel || hasLiveModel
+          ? { modelSelectionUpdatedAt: new Date().toISOString() }
+          : {}),
         ...(theme ? { theme } : {}),
       });
 
@@ -131,12 +148,14 @@ export class ProviderController {
         method: req.method,
         path: req.originalUrl || req.path,
         statusCode: 200,
-        summary: `Owner updated active provider models (${updated.selectedTextModel} / ${updated.selectedBackupModel} / ${updated.selectedVoiceModel}).`,
+        summary: `Owner updated active provider models (${updated.selectedTextModel || 'unset'} / ${updated.selectedBackupModel || 'unset'} / ${updated.selectedVoiceModel || 'unset'} / ${updated.selectedLiveModel || 'unset'}).`,
         details: {
           textProvider: activeTextType,
           textModel: updated.selectedTextModel,
           backupModel: updated.selectedBackupModel,
+          backupEnabled: updated.backupEnabled,
           voiceModel: updated.selectedVoiceModel,
+          liveModel: updated.selectedLiveModel,
         },
       });
 
@@ -148,7 +167,9 @@ export class ProviderController {
           voiceProvider: 'gemini',
           textModel: updated.selectedTextModel,
           backupModel: updated.selectedBackupModel,
+          backupEnabled: Boolean(updated.backupEnabled),
           voiceModel: updated.selectedVoiceModel,
+          liveModel: updated.selectedLiveModel || '',
         },
         timestamp: new Date().toISOString(),
       });
@@ -168,18 +189,21 @@ export class ProviderController {
           ? req.body.model.trim()
           : undefined;
 
-      if (requestedModel && isTtsModel(requestedModel)) {
+      const registry = AIProviderRegistry.getInstance();
+      const candidateModel = requestedModel ?? registry.getActiveTextModel();
+      const check = validateModelForRole(candidateModel, 'chat');
+      if (!check.valid) {
         res.status(400).json({
           success: false,
-          error: `Voice/TTS model '${requestedModel}' cannot be used as a chat model.`,
+          code: check.code,
+          error: check.error,
           timestamp: new Date().toISOString(),
         });
         return;
       }
 
-      const registry = AIProviderRegistry.getInstance();
       const activeTextType = registry.getDefaultTextType();
-      const result = await registry.testTextProvider(activeTextType, requestedModel);
+      const result = await registry.testTextProvider(activeTextType, check.cleaned);
 
       SecurityAuditService.record({
         eventType: 'provider_tested',
@@ -223,17 +247,20 @@ export class ProviderController {
           ? req.body.model.trim()
           : undefined;
 
-      if (requestedModel && !isTtsModel(requestedModel)) {
+      const registry = AIProviderRegistry.getInstance();
+      const candidateModel = requestedModel ?? registry.getActiveVoiceModel();
+      const check = validateModelForRole(candidateModel, 'tts');
+      if (!check.valid) {
         res.status(400).json({
           success: false,
-          error: `Chat model '${requestedModel}' cannot be used for voice. Select a TTS voice model.`,
+          code: check.code,
+          error: check.error,
           timestamp: new Date().toISOString(),
         });
         return;
       }
 
-      const registry = AIProviderRegistry.getInstance();
-      const result = await registry.testVoiceProvider('gemini', requestedModel);
+      const result = await registry.testVoiceProvider('gemini', check.cleaned);
 
       SecurityAuditService.record({
         eventType: 'provider_tested',

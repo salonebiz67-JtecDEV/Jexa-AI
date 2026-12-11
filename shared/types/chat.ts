@@ -51,6 +51,8 @@ export interface ChatMessageMetadata {
   tokens?: number;
   inputTokens?: number;
   outputTokens?: number;
+  tokensEstimated?: boolean;
+  usageStatus?: 'VERIFIED' | 'ESTIMATED' | 'UNKNOWN';
   latencyMs?: number;
   audioUrl?: string;
   isDevelopmentMock?: boolean;
@@ -138,15 +140,15 @@ export interface Conversation {
 
 export interface SendMessagePayload {
   conversationId?: string;
+  messageId?: string;
   message: string;
   history?: ClientHistoryMessage[];
-  aboutMe?: string;
-  behaviorInstructions?: string;
   stream?: boolean;
   personaId?: string;
   textProvider?: TextProviderType;
   textModel?: string;
   backupModel?: string;
+  backupEnabled?: boolean;
   isVoiceMode?: boolean;
   userContext?: {
     userName?: string;

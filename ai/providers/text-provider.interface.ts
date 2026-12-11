@@ -32,8 +32,19 @@ export interface TextGenerationRequest {
   metadata?: Record<string, any>;
   tools?: ToolDeclaration[];
   toolChoice?: 'auto' | 'none' | 'required';
-  purpose?: 'chat' | 'tool_round' | 'memory_extraction' | 'style_learner' | 'search_decision' | 'voice_tts';
+  purpose?:
+    | 'chat'
+    | 'tool_round'
+    | 'memory_extraction'
+    | 'style_learner'
+    | 'search_decision'
+    | 'title_generation'
+    | 'voice_tts';
   messageId?: string;
+  attemptNumber?: number;
+  isRetry?: boolean;
+  isFailover?: boolean;
+  failoverFromModel?: string;
 }
 
 export interface TextGenerationResponse {
@@ -44,6 +55,9 @@ export interface TextGenerationResponse {
     prompt: number;
     completion: number;
     total: number;
+    isEstimated?: boolean;
+    usageStatus?: 'VERIFIED' | 'ESTIMATED' | 'UNKNOWN';
+    estimationMethod?: string;
   };
   isMock: boolean;
   finishReason: 'stop' | 'length' | 'tool_call';

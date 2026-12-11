@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { isTtsModel } from '../../../shared/types/provider';
+import { validateModelForRole } from '../../../shared/types/provider';
 
 const SAFE_MODEL_REGEX = /^[a-zA-Z0-9._:/-]{1,120}$/;
 const SAFE_TOOL_NAME_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -50,6 +50,7 @@ export function validateChatRequest(req: Request, res: Response, next: NextFunct
     textProvider,
     textModel,
     backupModel,
+    backupEnabled,
     isVoiceMode,
     userContext,
   } = req.body;
@@ -71,8 +72,8 @@ export function validateChatRequest(req: Request, res: Response, next: NextFunct
   }
 
   if (history !== undefined) {
-    if (!Array.isArray(history) || history.length > 25) {
-      sendValidationError(res, 'history must be an array of at most 25 messages.');
+    if (!Array.isArray(history) || history.length > 45) {
+      sendValidationError(res, 'history must be an array of at most 45 messages.');
       return;
     }
     for (const item of history) {
@@ -106,6 +107,11 @@ export function validateChatRequest(req: Request, res: Response, next: NextFunct
     return;
   }
 
+  if (backupEnabled !== undefined && typeof backupEnabled !== 'boolean') {
+    sendValidationError(res, 'backupEnabled must be a boolean.');
+    return;
+  }
+
   if (isVoiceMode !== undefined && typeof isVoiceMode !== 'boolean') {
     sendValidationError(res, 'isVoiceMode must be a boolean.');
     return;
@@ -121,17 +127,18 @@ export function validateChatRequest(req: Request, res: Response, next: NextFunct
     return;
   }
 
-  for (const [label, modelVal] of [
-    ['textModel', textModel],
-    ['backupModel', backupModel],
+  for (const [label, role, modelVal] of [
+    ['textModel', 'chat', textModel],
+    ['backupModel', 'backup', backupModel],
   ] as const) {
     if (modelVal !== undefined && modelVal !== '') {
       if (typeof modelVal !== 'string' || !SAFE_MODEL_REGEX.test(modelVal.trim())) {
         sendValidationError(res, `${label} contains invalid characters or exceeds 120 characters.`);
         return;
       }
-      if (isTtsModel(modelVal.trim())) {
-        sendValidationError(res, `Voice/TTS model '${modelVal}' cannot be used for chat.`, 'INVALID_MODEL_TYPE');
+      const check = validateModelForRole(modelVal.trim(), role);
+      if (!check.valid) {
+        sendValidationError(res, check.error || `Invalid ${label}.`, check.code || 'INVALID_MODEL_TYPE');
         return;
       }
     }
@@ -193,8 +200,9 @@ export function validateVoiceRequest(req: Request, res: Response, next: NextFunc
       sendValidationError(res, 'Invalid voice model identifier.');
       return;
     }
-    if (!isTtsModel(model.trim())) {
-      sendValidationError(res, `Chat model '${model}' cannot be used for voice. Select a TTS voice model.`, 'INVALID_MODEL_TYPE');
+    const check = validateModelForRole(model.trim(), 'tts');
+    if (!check.valid) {
+      sendValidationError(res, check.error || 'Invalid Voice TTS model.', check.code || 'INVALID_MODEL_TYPE');
       return;
     }
   }
@@ -221,7 +229,9 @@ export function validateProviderSelectRequest(req: Request, res: Response, next:
     'voiceProvider',
     'textModel',
     'backupModel',
+    'backupEnabled',
     'voiceModel',
+    'liveModel',
     'theme',
   ]);
   for (const key of Object.keys(req.body)) {
@@ -231,32 +241,29 @@ export function validateProviderSelectRequest(req: Request, res: Response, next:
     }
   }
 
-  const { textModel, backupModel, voiceModel, theme } = req.body;
-  for (const [label, val] of [
-    ['textModel', textModel],
-    ['backupModel', backupModel],
+  const { textModel, backupModel, backupEnabled, voiceModel, liveModel, theme } = req.body;
+  for (const [label, role, val] of [
+    ['textModel', 'chat', textModel],
+    ['backupModel', 'backup', backupModel],
+    ['voiceModel', 'tts', voiceModel],
+    ['liveModel', 'live', liveModel],
   ] as const) {
     if (val !== undefined && val !== '') {
       if (typeof val !== 'string' || !SAFE_MODEL_REGEX.test(val.trim())) {
         sendValidationError(res, `${label} contains invalid characters.`);
         return;
       }
-      if (isTtsModel(val.trim())) {
-        sendValidationError(res, `Voice/TTS model '${val}' cannot be used as a chat model.`, 'INVALID_MODEL_TYPE');
+      const check = validateModelForRole(val.trim(), role);
+      if (!check.valid) {
+        sendValidationError(res, check.error || `Invalid ${label}.`, check.code || 'INVALID_MODEL_TYPE');
         return;
       }
     }
   }
 
-  if (voiceModel !== undefined && voiceModel !== '') {
-    if (typeof voiceModel !== 'string' || !SAFE_MODEL_REGEX.test(voiceModel.trim())) {
-      sendValidationError(res, 'voiceModel contains invalid characters.');
-      return;
-    }
-    if (!isTtsModel(voiceModel.trim())) {
-      sendValidationError(res, `Chat model '${voiceModel}' cannot be used for voice. Select a TTS voice model.`, 'INVALID_MODEL_TYPE');
-      return;
-    }
+  if (backupEnabled !== undefined && typeof backupEnabled !== 'boolean') {
+    sendValidationError(res, 'backupEnabled must be a boolean.');
+    return;
   }
 
   if (theme !== undefined && (typeof theme !== 'string' || !ALLOWED_THEMES.has(theme))) {
@@ -325,8 +332,11 @@ export function validateBrainProfileUpdateRequest(req: Request, res: Response, n
     'selectedTextProvider',
     'selectedTextModel',
     'selectedBackupModel',
+    'backupEnabled',
     'selectedVoiceProvider',
     'selectedVoiceModel',
+    'selectedLiveModel',
+    'modelSelectionUpdatedAt',
     'theme',
     'toneParameters',
     'voiceSettings',
@@ -349,15 +359,39 @@ export function validateBrainProfileUpdateRequest(req: Request, res: Response, n
     return;
   }
 
+  if (sanitized.backupEnabled !== undefined && typeof sanitized.backupEnabled !== 'boolean') {
+    sendValidationError(res, 'backupEnabled must be a boolean.');
+    return;
+  }
+
+  if (
+    sanitized.modelSelectionUpdatedAt !== undefined &&
+    sanitized.modelSelectionUpdatedAt !== null &&
+    typeof sanitized.modelSelectionUpdatedAt !== 'string'
+  ) {
+    sendValidationError(res, 'modelSelectionUpdatedAt must be an ISO string or null.');
+    return;
+  }
+
   if (sanitized.theme !== undefined && (typeof sanitized.theme !== 'string' || !ALLOWED_THEMES.has(sanitized.theme))) {
     sendValidationError(res, 'Invalid theme value.');
     return;
   }
 
-  for (const field of ['selectedTextModel', 'selectedBackupModel', 'selectedVoiceModel'] as const) {
+  for (const [field, role] of [
+    ['selectedTextModel', 'chat'],
+    ['selectedBackupModel', 'backup'],
+    ['selectedVoiceModel', 'tts'],
+    ['selectedLiveModel', 'live'],
+  ] as const) {
     if (sanitized[field] !== undefined && sanitized[field] !== '') {
       if (typeof sanitized[field] !== 'string' || !SAFE_MODEL_REGEX.test(sanitized[field].trim())) {
         sendValidationError(res, `Invalid ${field} identifier.`);
+        return;
+      }
+      const check = validateModelForRole(sanitized[field].trim(), role);
+      if (!check.valid) {
+        sendValidationError(res, check.error || `Invalid ${field}.`, check.code || 'INVALID_MODEL_TYPE');
         return;
       }
     }

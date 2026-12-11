@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { AIProviderRegistry } from '../../../ai/providers/registry';
 import { JEXA_IDENTITY } from '../../../ai/brain/identity';
 import { BrainProfile } from '../../../shared/types/brain';
-import { isTtsModel, scrubSecretsAndUrls } from '../../../shared/types/provider';
+import { scrubSecretsAndUrls, validateModelForRole } from '../../../shared/types/provider';
 import { SecurityAuditService } from '../services/security-audit.service';
 import { isOwnerAuthEnforced } from '../middleware/auth.middleware';
 
@@ -21,8 +21,11 @@ export function getInMemoryBrainProfile(): BrainProfile {
       selectedTextProvider: registry.getDefaultTextType(),
       selectedTextModel: registry.getActiveTextModel(),
       selectedBackupModel: registry.getActiveBackupModel(),
+      backupEnabled: registry.getBackupEnabled(),
       selectedVoiceProvider: 'gemini',
       selectedVoiceModel: registry.getActiveVoiceModel(),
+      selectedLiveModel: registry.getActiveLiveModel(),
+      modelSelectionUpdatedAt: null,
       theme: 'midnight',
       traits: [
         'Context-Aware Companion',
@@ -77,7 +80,9 @@ export class BrainController {
         'gemini',
         profile.selectedTextModel,
         profile.selectedBackupModel,
-        profile.selectedVoiceModel
+        profile.selectedVoiceModel,
+        profile.backupEnabled,
+        profile.selectedLiveModel
       );
 
       const providerStatus = isOwner
@@ -122,28 +127,69 @@ export class BrainController {
     try {
       const updates = { ...(req.body || {}) };
 
-      if (updates.selectedTextModel && isTtsModel(updates.selectedTextModel)) {
-        res.status(400).json({
-          success: false,
-          error: `Voice/TTS model '${updates.selectedTextModel}' cannot be used as the chat model.`,
-        });
-        return;
+      if (updates.selectedTextModel !== undefined && updates.selectedTextModel !== '') {
+        const check = validateModelForRole(updates.selectedTextModel, 'chat');
+        if (!check.valid) {
+          res.status(400).json({
+            success: false,
+            code: check.code,
+            error: check.error,
+          });
+          return;
+        }
+        updates.selectedTextModel = check.cleaned;
       }
 
-      if (updates.selectedBackupModel && isTtsModel(updates.selectedBackupModel)) {
-        res.status(400).json({
-          success: false,
-          error: `Voice/TTS model '${updates.selectedBackupModel}' cannot be used as the backup chat model.`,
-        });
-        return;
+      if (updates.selectedBackupModel !== undefined && updates.selectedBackupModel !== '') {
+        const check = validateModelForRole(updates.selectedBackupModel, 'backup');
+        if (!check.valid) {
+          res.status(400).json({
+            success: false,
+            code: check.code,
+            error: check.error,
+          });
+          return;
+        }
+        updates.selectedBackupModel = check.cleaned;
       }
 
-      if (updates.selectedVoiceModel && !isTtsModel(updates.selectedVoiceModel)) {
-        res.status(400).json({
-          success: false,
-          error: `Chat model '${updates.selectedVoiceModel}' cannot be used for voice. Select a TTS voice model.`,
-        });
-        return;
+      if (updates.selectedVoiceModel !== undefined && updates.selectedVoiceModel !== '') {
+        const check = validateModelForRole(updates.selectedVoiceModel, 'tts');
+        if (!check.valid) {
+          res.status(400).json({
+            success: false,
+            code: check.code,
+            error: check.error,
+          });
+          return;
+        }
+        updates.selectedVoiceModel = check.cleaned;
+      }
+
+      if (updates.selectedLiveModel !== undefined && updates.selectedLiveModel !== '') {
+        const check = validateModelForRole(updates.selectedLiveModel, 'live');
+        if (!check.valid) {
+          res.status(400).json({
+            success: false,
+            code: check.code,
+            error: check.error,
+          });
+          return;
+        }
+        updates.selectedLiveModel = check.cleaned;
+      }
+
+      if (
+        updates.selectedTextModel !== undefined ||
+        updates.selectedBackupModel !== undefined ||
+        updates.backupEnabled !== undefined ||
+        updates.selectedVoiceModel !== undefined ||
+        updates.selectedLiveModel !== undefined
+      ) {
+        updates.modelSelectionUpdatedAt =
+          typeof updates.modelSelectionUpdatedAt === 'string' && updates.modelSelectionUpdatedAt
+            ? updates.modelSelectionUpdatedAt
+            : new Date().toISOString();
       }
 
       const registry = AIProviderRegistry.getInstance();
@@ -158,7 +204,9 @@ export class BrainController {
       registry.setSelectedModels({
         textModel: updated.selectedTextModel,
         backupModel: updated.selectedBackupModel,
+        backupEnabled: updated.backupEnabled,
         voiceModel: updated.selectedVoiceModel,
+        liveModel: updated.selectedLiveModel,
       });
 
       SecurityAuditService.record({

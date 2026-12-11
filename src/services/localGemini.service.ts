@@ -2,21 +2,19 @@ import {
   BrainProfile,
   ChatMessage,
   ChatResponsePayload,
-  DEFAULT_BACKUP_MODEL,
-  DEFAULT_CHAT_MODEL,
-  DEFAULT_VOICE_MODEL,
-  RESILIENT_GEMINI_FALLBACK_MODELS,
   ProviderHealthStatus,
   ProviderStatus,
   SendMessagePayload,
   VoiceSynthesisRequest,
-  isTtsModel,
+  validateModelForRole,
   formatCleanProviderError,
 } from '../../shared/types';
 import { LocalConfigManager } from '../../shared/config/local-config';
+import { getModelSelection } from '../../shared/config/model-selection';
 import { initVariablesStorage } from './variablesStorage';
-import { safeStorage } from './storage';
-import { PERSONALITY_PRESETS } from '../../ai/brain/personality';
+import { assembleConversationContext } from '../../ai/brain/context-handler';
+import { cleanAndNormalizeResponseContent } from '../../ai/brain/response-cleaner';
+import { LocalUsageTracker, LocalUsagePurpose, LocalUsageStatusLabel } from './localUsageTracker';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -26,13 +24,15 @@ export class LocalGeminiError extends Error {
   public provider = 'gemini';
   public model?: string;
   public fallbackUsed?: boolean;
+  public usageMetadata?: any;
 
   constructor(
     message: string,
     status: number,
     code: string,
     model?: string,
-    fallbackUsed?: boolean
+    fallbackUsed?: boolean,
+    usageMetadata?: any
   ) {
     super(message);
     this.name = 'LocalGeminiError';
@@ -40,6 +40,7 @@ export class LocalGeminiError extends Error {
     this.code = code;
     this.model = model;
     this.fallbackUsed = fallbackUsed;
+    this.usageMetadata = usageMetadata;
   }
 }
 
@@ -89,116 +90,122 @@ function isTransientLocalFailure(err: any): boolean {
   );
 }
 
-function buildLocalFallbackOrder(primaryModel: string, backupModel: string): string[] {
-  const seen = new Set<string>();
-  const ordered: string[] = [];
-  for (const m of [primaryModel, backupModel, ...RESILIENT_GEMINI_FALLBACK_MODELS]) {
-    const clean = (m || '').trim();
-    if (clean && !isTtsModel(clean) && !seen.has(clean)) {
-      seen.add(clean);
-      ordered.push(clean);
+function buildLocalFallbackOrder(
+  primaryModel: string,
+  backupModel: string,
+  backupEnabled: boolean
+): string[] {
+  const ordered: string[] = [primaryModel];
+  if (!backupEnabled) {
+    return ordered;
+  }
+  const cleanBackup = (backupModel || '').trim();
+  if (cleanBackup && cleanBackup !== primaryModel) {
+    const check = validateModelForRole(cleanBackup, 'backup');
+    if (check.valid) {
+      ordered.push(check.cleaned);
     }
   }
   return ordered;
 }
 
-function resolveSavedChatModel(requested?: string, fallback: string = DEFAULT_CHAT_MODEL): string {
+function resolveSavedChatModel(requested?: string, cfgTextModel?: string): string {
+  const selection = getModelSelection();
   const candidates = [
     requested,
-    safeStorage.getItem('jexa_text_model') || undefined,
-    LocalConfigManager.getGeminiConfig().textModel,
-    fallback,
+    selection.primaryChatModel,
+    cfgTextModel ?? LocalConfigManager.getGeminiConfig().textModel,
   ];
   for (const c of candidates) {
     const trimmed = (c || '').trim();
-    if (trimmed && !isTtsModel(trimmed) && !RETIRED_GEMINI_MODELS.has(trimmed)) {
+    if (trimmed) {
       return trimmed;
     }
   }
-  return fallback;
+  return '';
 }
 
-function resolveSavedBackupModel(requested?: string): string {
+function resolveSavedBackupModel(requested?: string, cfgBackupModel?: string): string {
+  const selection = getModelSelection();
   const candidates = [
     requested,
-    safeStorage.getItem('jexa_backup_model') || undefined,
-    LocalConfigManager.getGeminiConfig().backupModel,
-    DEFAULT_BACKUP_MODEL,
+    selection.backupChatModel,
+    cfgBackupModel ?? LocalConfigManager.getGeminiConfig().backupModel,
   ];
   for (const c of candidates) {
     const trimmed = (c || '').trim();
-    if (trimmed && !isTtsModel(trimmed) && !RETIRED_GEMINI_MODELS.has(trimmed)) {
+    if (trimmed) {
       return trimmed;
     }
   }
-  return DEFAULT_BACKUP_MODEL;
+  return '';
 }
 
-function resolveSavedVoiceModel(requested?: string): string {
+function resolveSavedVoiceModel(requested?: string, cfgVoiceModel?: string): string {
+  const selection = getModelSelection();
   const candidates = [
     requested,
-    safeStorage.getItem('jexa_voice_model') || undefined,
-    LocalConfigManager.getGeminiConfig().voiceModel,
-    DEFAULT_VOICE_MODEL,
+    selection.voiceTtsModel,
+    cfgVoiceModel ?? LocalConfigManager.getGeminiConfig().voiceModel,
   ];
   for (const c of candidates) {
     const trimmed = (c || '').trim();
-    if (trimmed && isTtsModel(trimmed)) {
+    if (trimmed) {
       return trimmed;
     }
   }
-  return DEFAULT_VOICE_MODEL;
+  return '';
+}
+
+function resolveSavedLiveModel(requested?: string, cfgLiveModel?: string): string {
+  const selection = getModelSelection();
+  const candidates = [
+    requested,
+    selection.liveVoiceModel,
+    cfgLiveModel ?? LocalConfigManager.getGeminiConfig().liveModel,
+  ];
+  for (const c of candidates) {
+    const trimmed = (c || '').trim();
+    if (trimmed) {
+      return trimmed;
+    }
+  }
+  return '';
 }
 
 function resolveSavedVoiceName(requested?: string): string {
+  const selection = getModelSelection();
   return (
     (requested || '').trim() ||
-    (safeStorage.getItem('jexa_voice_name') || '').trim() ||
+    selection.voicePersona ||
     LocalConfigManager.getGeminiConfig().voiceName ||
     'aura'
   );
 }
 
-function buildSystemInstruction(payload: SendMessagePayload): string {
-  const personality = PERSONALITY_PRESETS.empathetic_companion;
-  const nowUtc = new Date().toISOString().split('T')[0];
+function prepareSharedLocalPrompt(payload: SendMessagePayload): {
+  systemInstruction: string;
+  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  hasNoEmojiPreference?: boolean;
+} {
+  const assembled = assembleConversationContext({
+    personality: (payload.personaId as any) || 'empathetic_companion',
+    history: Array.isArray(payload.history) ? payload.history : [],
+    currentMessage: payload.message,
+    userContext: payload.userContext,
+    isVoiceMode: Boolean(payload.isVoiceMode),
+    isStandaloneOnDevice: true,
+    includeTools: false,
+    availableTools: [],
+  });
 
-  const parts: string[] = [
-    `You are JEXA, a warm, intelligent, and thoughtful personal AI assistant.`,
-    personality.systemPromptModifier,
-    `Current UTC date: ${nowUtc}.`,
-    `Mode: Standalone On-Device Gemini mode (no backend server connected). Be honest about capabilities: you do not have access to live web search (web_search), URL link fetching (open_link), or server diagnostics unless a backend URL is configured. Never invent live news or pretend to browse the web.`,
-  ];
-
-  if (payload.isVoiceMode) {
-    parts.push(
-      'The user is speaking in Live Voice Mode. Keep replies concise, conversational, and natural to hear spoken aloud (avoid markdown formatting and long bullet lists unless asked).'
-    );
-  }
-
-  if (payload.aboutMe && payload.aboutMe.trim()) {
-    parts.push(`User profile & preferences:\n${payload.aboutMe.trim()}`);
-  }
-
-  if (payload.behaviorInstructions && payload.behaviorInstructions.trim()) {
-    parts.push(`Custom behavior instructions:\n${payload.behaviorInstructions.trim()}`);
-  }
-
-  return parts.join('\n\n');
-}
-
-function buildGeminiContents(payload: SendMessagePayload): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
   const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
-  const history = Array.isArray(payload.history) ? payload.history.slice(-8) : [];
-
-  for (const item of history) {
-    if (!item || typeof item.content !== 'string' || !item.content.trim()) continue;
-    const role: 'user' | 'model' = item.role === 'assistant' ? 'model' : 'user';
-    const prev = contents[contents.length - 1];
-    if (prev && prev.role === role) {
-      prev.parts.push({ text: item.content });
-    } else {
-      contents.push({ role, parts: [{ text: item.content }] });
+  for (const m of assembled.formattedMessages) {
+    if (m.role === 'user' || m.role === 'assistant') {
+      contents.push({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      });
     }
   }
 
@@ -206,15 +213,15 @@ function buildGeminiContents(payload: SendMessagePayload): Array<{ role: 'user' 
     contents.shift();
   }
 
-  const msg = (payload.message || '').trim();
-  const prev = contents[contents.length - 1];
-  if (prev && prev.role === 'user') {
-    prev.parts.push({ text: msg });
-  } else {
-    contents.push({ role: 'user', parts: [{ text: msg }] });
+  if (contents.length === 0) {
+    contents.push({ role: 'user', parts: [{ text: (payload.message || '').trim() }] });
   }
 
-  return contents;
+  return {
+    systemInstruction: assembled.systemPrompt,
+    contents,
+    hasNoEmojiPreference: assembled.hasNoEmojiPreference,
+  };
 }
 
 function decodeBase64ToBytes(base64: string): Uint8Array {
@@ -286,8 +293,90 @@ function mapHttpFailure(status: number, rawBody: string, model: string, fallback
     formatted.statusCode,
     formatted.code,
     model,
-    fallbackUsed
+    fallbackUsed,
+    errObj?.usageMetadata || errObj?.error?.usageMetadata
   );
+}
+
+function parseLocalUsageMetadata(
+  usage: any,
+  systemInstruction: string,
+  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>,
+  responseText: string
+): {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  isEstimated: boolean;
+  usageStatus: 'VERIFIED' | 'ESTIMATED';
+  estimationMethod?: string;
+} {
+  const hasPrompt = typeof usage?.promptTokenCount === 'number' && Number.isFinite(usage.promptTokenCount);
+  const hasCandidates =
+    typeof usage?.candidatesTokenCount === 'number' && Number.isFinite(usage.candidatesTokenCount);
+  const hasTotal = typeof usage?.totalTokenCount === 'number' && Number.isFinite(usage.totalTokenCount);
+
+  if (hasPrompt && (hasCandidates || hasTotal)) {
+    const promptTokens = Math.max(0, Math.round(usage.promptTokenCount));
+    const completionTokens = hasCandidates
+      ? Math.max(0, Math.round(usage.candidatesTokenCount))
+      : Math.max(0, Math.round(usage.totalTokenCount) - promptTokens);
+    const totalTokens = hasTotal ? Math.max(0, Math.round(usage.totalTokenCount)) : promptTokens + completionTokens;
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      isEstimated: false,
+      usageStatus: 'VERIFIED',
+    };
+  }
+
+  const promptChars = (systemInstruction?.length || 0) + JSON.stringify(contents).length;
+  const promptTokens = hasPrompt ? Math.max(0, Math.round(usage.promptTokenCount)) : Math.max(1, Math.ceil(promptChars / 4));
+  const completionTokens = hasCandidates
+    ? Math.max(0, Math.round(usage.candidatesTokenCount))
+    : responseText.length > 0
+    ? Math.ceil(responseText.length / 4)
+    : 0;
+  const totalTokens = hasTotal ? Math.max(0, Math.round(usage.totalTokenCount)) : promptTokens + completionTokens;
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    isEstimated: true,
+    usageStatus: 'ESTIMATED',
+    estimationMethod: 'chars_div_4',
+  };
+}
+
+function parseLocalFailedUsage(usage: any): {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  usageStatus: 'VERIFIED' | 'UNKNOWN';
+  isEstimated: boolean;
+} {
+  const hasPrompt = typeof usage?.promptTokenCount === 'number' && Number.isFinite(usage.promptTokenCount);
+  const hasCandidates =
+    typeof usage?.candidatesTokenCount === 'number' && Number.isFinite(usage.candidatesTokenCount);
+  const hasTotal = typeof usage?.totalTokenCount === 'number' && Number.isFinite(usage.totalTokenCount);
+
+  if (hasPrompt && (hasCandidates || hasTotal)) {
+    const promptTokens = Math.max(0, Math.round(usage.promptTokenCount));
+    const completionTokens = hasCandidates
+      ? Math.max(0, Math.round(usage.candidatesTokenCount))
+      : Math.max(0, Math.round(usage.totalTokenCount) - promptTokens);
+    const totalTokens = hasTotal ? Math.max(0, Math.round(usage.totalTokenCount)) : promptTokens + completionTokens;
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      usageStatus: 'VERIFIED',
+      isEstimated: false,
+    };
+  }
+
+  return { usageStatus: 'UNKNOWN', isEstimated: false };
 }
 
 function extractTextFromCandidate(json: any): string {
@@ -306,11 +395,19 @@ async function generateOnce(params: {
   contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
   temperature: number;
   maxOutputTokens: number;
+  purpose?: LocalUsagePurpose;
+  messageId?: string;
+  isFailover?: boolean;
+  failoverFromModel?: string;
+  baseAttempt?: number;
 }): Promise<{
   content: string;
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  isEstimated: boolean;
+  usageStatus: LocalUsageStatusLabel;
+  estimationMethod?: string;
 }> {
   const generationConfig: Record<string, any> = {
     maxOutputTokens: params.maxOutputTokens,
@@ -319,9 +416,15 @@ async function generateOnce(params: {
     generationConfig.temperature = params.temperature;
   }
 
+  const baseAttempt = params.baseAttempt ?? 1;
+
   for (let attempt = 1; attempt <= 2; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 35000);
+    const attemptStart = Date.now();
+    const effectiveAttempt = baseAttempt + attempt - 1;
+    const isRetry = Boolean(params.isFailover) || attempt > 1;
+
     try {
       const res = await fetch(
         `${GEMINI_API_BASE}/models/${encodeURIComponent(params.model)}:generateContent`,
@@ -347,12 +450,33 @@ async function generateOnce(params: {
 
       const json = rawText ? JSON.parse(rawText) : {};
       const content = extractTextFromCandidate(json);
-      const usage = json?.usageMetadata;
-      const promptTokens = usage?.promptTokenCount ?? Math.max(1, Math.ceil(JSON.stringify(params.contents).length / 4));
-      const completionTokens = usage?.candidatesTokenCount ?? Math.max(1, Math.ceil(content.length / 4));
-      const totalTokens = usage?.totalTokenCount ?? promptTokens + completionTokens;
+      const parsedUsage = parseLocalUsageMetadata(
+        json?.usageMetadata,
+        params.systemInstruction,
+        params.contents,
+        content
+      );
 
-      return { content, promptTokens, completionTokens, totalTokens };
+      LocalUsageTracker.recordAICall({
+        provider: 'gemini',
+        model: params.model,
+        purpose: params.purpose || 'chat',
+        promptTokens: parsedUsage.promptTokens,
+        completionTokens: parsedUsage.completionTokens,
+        totalTokens: parsedUsage.totalTokens,
+        isEstimated: parsedUsage.isEstimated,
+        usageStatus: parsedUsage.usageStatus,
+        estimationMethod: parsedUsage.estimationMethod,
+        durationMs: Date.now() - attemptStart,
+        status: 'ok',
+        messageId: params.messageId,
+        attemptNumber: effectiveAttempt,
+        isRetry,
+        isFailover: Boolean(params.isFailover),
+        failoverFromModel: params.failoverFromModel,
+      });
+
+      return { content, ...parsedUsage };
     } catch (err: any) {
       const mapped =
         err instanceof LocalGeminiError
@@ -365,6 +489,29 @@ async function generateOnce(params: {
               'NETWORK_FAILURE',
               params.model
             );
+
+      const failedUsage = parseLocalFailedUsage(mapped.usageMetadata);
+      const isRl = mapped.status === 429 || mapped.code === 'QUOTA_EXHAUSTED';
+      LocalUsageTracker.recordAICall({
+        provider: 'gemini',
+        model: params.model,
+        purpose: params.purpose || 'chat',
+        promptTokens: failedUsage.promptTokens,
+        completionTokens: failedUsage.completionTokens,
+        totalTokens: failedUsage.totalTokens,
+        isEstimated: failedUsage.isEstimated,
+        usageStatus: failedUsage.usageStatus,
+        durationMs: Date.now() - attemptStart,
+        status: isRl ? 'rate_limited' : 'error',
+        messageId: params.messageId,
+        attemptNumber: effectiveAttempt,
+        isRetry,
+        isFailover: Boolean(params.isFailover),
+        failoverFromModel: params.failoverFromModel,
+        errorStatusCode: mapped.status,
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+      });
 
       if (attempt < 2 && isTransientLocalFailure(mapped)) {
         await new Promise((r) => setTimeout(r, 400 + Math.floor(Math.random() * 150)));
@@ -386,11 +533,19 @@ async function streamOnce(params: {
   temperature: number;
   maxOutputTokens: number;
   onChunk?: (chunk: string) => void;
+  purpose?: LocalUsagePurpose;
+  messageId?: string;
+  isFailover?: boolean;
+  failoverFromModel?: string;
+  baseAttempt?: number;
 }): Promise<{
   content: string;
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  isEstimated: boolean;
+  usageStatus: LocalUsageStatusLabel;
+  estimationMethod?: string;
 }> {
   const generationConfig: Record<string, any> = {
     maxOutputTokens: params.maxOutputTokens,
@@ -401,9 +556,16 @@ async function streamOnce(params: {
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 45000);
+  const streamStart = Date.now();
+  let effectiveAttempt = params.baseAttempt ?? 1;
+  let recordedStreamAttempt = false;
+
   try {
     let res: Response | null = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
+      const attemptStart = Date.now();
+      effectiveAttempt = (params.baseAttempt ?? 1) + attempt - 1;
+      const isRetry = Boolean(params.isFailover) || attempt > 1;
       res = await fetch(
         `${GEMINI_API_BASE}/models/${encodeURIComponent(params.model)}:streamGenerateContent?alt=sse`,
         {
@@ -422,10 +584,38 @@ async function streamOnce(params: {
         }
       );
 
-      if (res.ok || attempt >= 2 || (res.status !== 503 && res.status !== 429)) {
+      if (res.ok) {
         break;
       }
-      await new Promise((r) => setTimeout(r, 400 + Math.floor(Math.random() * 150)));
+
+      if (attempt < 2 && (res.status === 503 || res.status === 429)) {
+        const rawErrAttempt = await res.text().catch(() => '');
+        const mappedAttempt = mapHttpFailure(res.status, rawErrAttempt, params.model);
+        const failedUsage = parseLocalFailedUsage(mappedAttempt.usageMetadata);
+        LocalUsageTracker.recordAICall({
+          provider: 'gemini',
+          model: params.model,
+          purpose: params.purpose || 'chat',
+          promptTokens: failedUsage.promptTokens,
+          completionTokens: failedUsage.completionTokens,
+          totalTokens: failedUsage.totalTokens,
+          isEstimated: failedUsage.isEstimated,
+          usageStatus: failedUsage.usageStatus,
+          durationMs: Date.now() - attemptStart,
+          status: res.status === 429 ? 'rate_limited' : 'error',
+          messageId: params.messageId,
+          attemptNumber: effectiveAttempt,
+          isRetry,
+          isFailover: Boolean(params.isFailover),
+          failoverFromModel: params.failoverFromModel,
+          errorStatusCode: mappedAttempt.status,
+          errorCode: mappedAttempt.code,
+          errorMessage: mappedAttempt.message,
+        });
+        await new Promise((r) => setTimeout(r, 400 + Math.floor(Math.random() * 150)));
+        continue;
+      }
+      break;
     }
 
     if (!res || !res.ok || !res.body) {
@@ -472,22 +662,67 @@ async function streamOnce(params: {
       }
     }
 
-    const promptTokens = usage?.promptTokenCount ?? Math.max(1, Math.ceil(JSON.stringify(params.contents).length / 4));
-    const completionTokens = usage?.candidatesTokenCount ?? Math.max(1, Math.ceil(fullText.length / 4));
-    const totalTokens = usage?.totalTokenCount ?? promptTokens + completionTokens;
+    const parsedUsage = parseLocalUsageMetadata(usage, params.systemInstruction, params.contents, fullText);
+    recordedStreamAttempt = true;
 
-    return { content: fullText, promptTokens, completionTokens, totalTokens };
+    LocalUsageTracker.recordAICall({
+      provider: 'gemini',
+      model: params.model,
+      purpose: params.purpose || 'chat',
+      promptTokens: parsedUsage.promptTokens,
+      completionTokens: parsedUsage.completionTokens,
+      totalTokens: parsedUsage.totalTokens,
+      isEstimated: parsedUsage.isEstimated,
+      usageStatus: parsedUsage.usageStatus,
+      estimationMethod: parsedUsage.estimationMethod,
+      durationMs: Date.now() - streamStart,
+      status: 'ok',
+      messageId: params.messageId,
+      attemptNumber: effectiveAttempt,
+      isRetry: Boolean(params.isFailover) || effectiveAttempt > (params.baseAttempt ?? 1),
+      isFailover: Boolean(params.isFailover),
+      failoverFromModel: params.failoverFromModel,
+    });
+
+    return { content: fullText, ...parsedUsage };
   } catch (err: any) {
-    if (err instanceof LocalGeminiError) throw err;
-    if (err?.name === 'AbortError') {
-      throw new LocalGeminiError('Gemini stream timed out.', 504, 'PROVIDER_TIMEOUT', params.model);
+    const mapped =
+      err instanceof LocalGeminiError
+        ? err
+        : err?.name === 'AbortError'
+        ? new LocalGeminiError('Gemini stream timed out.', 504, 'PROVIDER_TIMEOUT', params.model)
+        : new LocalGeminiError(
+            err?.message || 'Unable to reach Google Gemini API. Check your internet connection.',
+            0,
+            'NETWORK_FAILURE',
+            params.model
+          );
+
+    if (!recordedStreamAttempt) {
+      const failedUsage = parseLocalFailedUsage(mapped.usageMetadata);
+      const isRl = mapped.status === 429 || mapped.code === 'QUOTA_EXHAUSTED';
+      LocalUsageTracker.recordAICall({
+        provider: 'gemini',
+        model: params.model,
+        purpose: params.purpose || 'chat',
+        promptTokens: failedUsage.promptTokens,
+        completionTokens: failedUsage.completionTokens,
+        totalTokens: failedUsage.totalTokens,
+        isEstimated: failedUsage.isEstimated,
+        usageStatus: failedUsage.usageStatus,
+        durationMs: Date.now() - streamStart,
+        status: isRl ? 'rate_limited' : 'error',
+        messageId: params.messageId,
+        attemptNumber: effectiveAttempt,
+        isRetry: Boolean(params.isFailover) || effectiveAttempt > (params.baseAttempt ?? 1),
+        isFailover: Boolean(params.isFailover),
+        failoverFromModel: params.failoverFromModel,
+        errorStatusCode: mapped.status,
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+      });
     }
-    throw new LocalGeminiError(
-      err?.message || 'Unable to reach Google Gemini API. Check your internet connection.',
-      0,
-      'NETWORK_FAILURE',
-      params.model
-    );
+    throw mapped;
   } finally {
     clearTimeout(timer);
   }
@@ -496,9 +731,11 @@ async function streamOnce(params: {
 export const LocalGeminiService = {
   getLocalBrainProfile(): { profile: BrainProfile; providerStatus: ProviderStatus } {
     const cfg = LocalConfigManager.getGeminiConfig();
-    const textModel = resolveSavedChatModel();
-    const backupModel = resolveSavedBackupModel();
-    const voiceModel = resolveSavedVoiceModel();
+    const selection = getModelSelection();
+    const textModel = resolveSavedChatModel(undefined, cfg.textModel);
+    const backupModel = resolveSavedBackupModel(undefined, cfg.backupModel);
+    const voiceModel = resolveSavedVoiceModel(undefined, cfg.voiceModel);
+    const liveModel = resolveSavedLiveModel(undefined, cfg.liveModel);
     const voiceId = resolveSavedVoiceName();
     const hasKey = Boolean(cfg.apiKey);
 
@@ -514,8 +751,11 @@ export const LocalGeminiService = {
       selectedTextProvider: 'gemini',
       selectedTextModel: textModel,
       selectedBackupModel: backupModel,
+      backupEnabled: cfg.backupEnabled,
       selectedVoiceProvider: 'gemini',
       selectedVoiceModel: voiceModel,
+      selectedLiveModel: liveModel,
+      modelSelectionUpdatedAt: selection.updatedAt,
       theme: 'dark',
       traits: ['warm', 'thoughtful', 'clear', 'honest'],
       toneParameters: {
@@ -542,43 +782,54 @@ export const LocalGeminiService = {
 
   getLocalProviderStatus(): ProviderStatus {
     const cfg = LocalConfigManager.getGeminiConfig();
-    const textModel = resolveSavedChatModel();
-    const backupModel = resolveSavedBackupModel();
-    const voiceModel = resolveSavedVoiceModel();
+    const textModel = resolveSavedChatModel(undefined, cfg.textModel);
+    const backupModel = resolveSavedBackupModel(undefined, cfg.backupModel);
+    const voiceModel = resolveSavedVoiceModel(undefined, cfg.voiceModel);
+    const liveModel = resolveSavedLiveModel(undefined, cfg.liveModel);
     const hasTextKey = Boolean(cfg.apiKey);
     const hasVoiceKey = Boolean(cfg.voiceApiKey);
+    const hasTextModel = validateModelForRole(textModel, 'chat').valid;
+    const hasVoiceModel = validateModelForRole(voiceModel, 'tts').valid;
 
-    const textHealth: ProviderHealthStatus = hasTextKey ? 'CONNECTED' : 'NOT_CONFIGURED';
-    const voiceHealth: ProviderHealthStatus = hasVoiceKey ? 'READY' : 'NOT_CONFIGURED';
+    const textHealth: ProviderHealthStatus =
+      hasTextKey && hasTextModel ? 'CONNECTED' : 'NOT_CONFIGURED';
+    const voiceHealth: ProviderHealthStatus =
+      hasVoiceKey && hasVoiceModel ? 'READY' : 'NOT_CONFIGURED';
 
     return {
       textProvider: {
         type: 'gemini',
-        isConfigured: hasTextKey,
+        isConfigured: hasTextKey && hasTextModel,
         hasApiKey: hasTextKey,
         model: textModel,
         backupModel,
+        backupEnabled: cfg.backupEnabled,
         status: textHealth,
-        description: hasTextKey
-          ? 'Google Gemini direct on-device execution'
-          : 'GEMINI_API_KEY missing in Variables',
+        description: !hasTextKey
+          ? 'GEMINI_API_KEY missing in Variables'
+          : !hasTextModel
+          ? 'Primary chat model not selected'
+          : 'Google Gemini direct on-device execution',
       },
       voiceProvider: {
         type: 'gemini',
-        isConfigured: hasVoiceKey,
+        isConfigured: hasVoiceKey && hasVoiceModel,
         hasApiKey: hasVoiceKey,
         model: voiceModel,
+        liveModel,
         voiceId: 'Aoede / Fenrir / Kore',
         status: voiceHealth,
-        description: hasVoiceKey
-          ? 'Gemini Neural Voice direct on-device'
-          : 'GEMINI_API_KEY missing in Variables',
+        description: !hasVoiceKey
+          ? 'GEMINI_API_KEY missing in Variables'
+          : !hasVoiceModel
+          ? 'Voice TTS model not selected'
+          : 'Gemini Neural Voice direct on-device',
       },
       availableTextProviders: [
         {
           type: 'gemini',
           name: 'Google Gemini (On-Device)',
-          isConfigured: hasTextKey,
+          isConfigured: hasTextKey && hasTextModel,
           model: textModel,
           description: 'Direct Google Gemini API using your local Variables key',
           status: textHealth,
@@ -588,7 +839,7 @@ export const LocalGeminiService = {
         {
           type: 'gemini',
           name: 'Gemini Voice TTS (On-Device)',
-          isConfigured: hasVoiceKey,
+          isConfigured: hasVoiceKey && hasVoiceModel,
           model: voiceModel,
           voiceId: 'Aoede (Aura) / Fenrir (Atlas) / Kore (Lyra)',
           description: 'Direct Gemini Neural TTS using your local Variables key',
@@ -600,13 +851,24 @@ export const LocalGeminiService = {
         isConfigured: false,
         status: 'unconfigured_fallback',
       },
-      isProductionReady: hasTextKey && hasVoiceKey,
+      isProductionReady: hasTextKey && hasTextModel && hasVoiceKey && hasVoiceModel,
     };
   },
 
   async sendMessage(payload: SendMessagePayload): Promise<ChatResponsePayload> {
     await initVariablesStorage();
     const cfg = LocalConfigManager.getGeminiConfig();
+    const primaryCandidate = resolveSavedChatModel(payload.textModel, cfg.textModel);
+    const primaryCheck = validateModelForRole(primaryCandidate, 'chat');
+    if (!primaryCheck.valid) {
+      throw new LocalGeminiError(
+        primaryCheck.error || 'Choose a primary Gemini chat model in Settings.',
+        400,
+        primaryCheck.code || 'MODEL_NOT_SELECTED',
+        primaryCandidate || undefined
+      );
+    }
+
     if (!cfg.apiKey) {
       throw new LocalGeminiError(
         'GEMINI_API_KEY is not configured. Open Variables in the sidebar to add your GEMINI_API_KEY.',
@@ -615,21 +877,44 @@ export const LocalGeminiService = {
       );
     }
 
-    const primaryModel = resolveSavedChatModel(payload.textModel, cfg.textModel);
-    const backupModel = resolveSavedBackupModel(payload.backupModel);
-    const systemInstruction = buildSystemInstruction(payload);
-    const contents = buildGeminiContents(payload);
-    const startedAt = Date.now();
+    const primaryModel = primaryCheck.cleaned;
+    const backupEnabled =
+      payload.backupEnabled !== undefined ? Boolean(payload.backupEnabled) : cfg.backupEnabled;
+    const backupModel = resolveSavedBackupModel(payload.backupModel, cfg.backupModel);
+    if (backupEnabled && backupModel) {
+      const backupCheck = validateModelForRole(backupModel, 'backup');
+      if (!backupCheck.valid) {
+        throw new LocalGeminiError(
+          backupCheck.error || 'Invalid backup Gemini model.',
+          400,
+          backupCheck.code || 'INVALID_MODEL_TYPE',
+          backupModel
+        );
+      }
+    }
 
-    const candidates = buildLocalFallbackOrder(primaryModel, backupModel);
+    const { systemInstruction, contents, hasNoEmojiPreference } = prepareSharedLocalPrompt(payload);
+    const startedAt = Date.now();
+    const userMessageId = payload.messageId?.trim() || `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    const candidates = buildLocalFallbackOrder(primaryModel, backupModel, backupEnabled);
     let usedModel = primaryModel;
     let fallbackUsed = false;
-    let result: { content: string; promptTokens: number; completionTokens: number; totalTokens: number } | null = null;
+    let result: {
+      content: string;
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+      isEstimated: boolean;
+      usageStatus: LocalUsageStatusLabel;
+      estimationMethod?: string;
+    } | null = null;
     let lastError: any = null;
 
     for (let i = 0; i < candidates.length; i++) {
       const model = candidates[i];
-      if (i > 0) {
+      const isFailover = i > 0;
+      if (isFailover) {
         fallbackUsed = true;
       }
       try {
@@ -640,6 +925,11 @@ export const LocalGeminiService = {
           contents,
           temperature: cfg.temperature,
           maxOutputTokens: cfg.maxTokens,
+          purpose: 'chat',
+          messageId: userMessageId,
+          isFailover,
+          failoverFromModel: isFailover ? candidates[i - 1] : undefined,
+          baseAttempt: i + 1,
         });
         usedModel = model;
         break;
@@ -658,11 +948,21 @@ export const LocalGeminiService = {
       throw lastError;
     }
 
+    const isFirstTurn = !Array.isArray(payload.history) || payload.history.length === 0;
+    const userAskedIdentity = /^(who\s+are\s+you|what\s+is\s+your\s+name|what\s+can\s+you\s+do|tell\s+me\s+about\s+yourself)\b/i.test(
+      (payload.message || '').trim()
+    );
+    const cleanedContent = cleanAndNormalizeResponseContent(result.content, {
+      isFirstTurn,
+      userAskedIdentity,
+      stripEmojis: hasNoEmojiPreference,
+    });
+
     const message: ChatMessage = {
       id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       conversationId: payload.conversationId || `conv-${Date.now()}`,
       role: 'assistant',
-      content: result.content,
+      content: cleanedContent || result.content,
       createdAt: new Date().toISOString(),
       status: 'complete',
       metadata: {
@@ -672,6 +972,8 @@ export const LocalGeminiService = {
         tokens: result.totalTokens,
         inputTokens: result.promptTokens,
         outputTokens: result.completionTokens,
+        tokensEstimated: result.isEstimated,
+        usageStatus: result.usageStatus,
         latencyMs: Date.now() - startedAt,
       },
     };
@@ -689,6 +991,17 @@ export const LocalGeminiService = {
   ): Promise<ChatResponsePayload> {
     await initVariablesStorage();
     const cfg = LocalConfigManager.getGeminiConfig();
+    const primaryCandidate = resolveSavedChatModel(payload.textModel, cfg.textModel);
+    const primaryCheck = validateModelForRole(primaryCandidate, 'chat');
+    if (!primaryCheck.valid) {
+      throw new LocalGeminiError(
+        primaryCheck.error || 'Choose a primary Gemini chat model in Settings.',
+        400,
+        primaryCheck.code || 'MODEL_NOT_SELECTED',
+        primaryCandidate || undefined
+      );
+    }
+
     if (!cfg.apiKey) {
       throw new LocalGeminiError(
         'GEMINI_API_KEY is not configured. Open Variables in the sidebar to add your GEMINI_API_KEY.',
@@ -697,17 +1010,39 @@ export const LocalGeminiService = {
       );
     }
 
-    const primaryModel = resolveSavedChatModel(payload.textModel, cfg.textModel);
-    const backupModel = resolveSavedBackupModel(payload.backupModel);
-    const systemInstruction = buildSystemInstruction(payload);
-    const contents = buildGeminiContents(payload);
-    const startedAt = Date.now();
+    const primaryModel = primaryCheck.cleaned;
+    const backupEnabled =
+      payload.backupEnabled !== undefined ? Boolean(payload.backupEnabled) : cfg.backupEnabled;
+    const backupModel = resolveSavedBackupModel(payload.backupModel, cfg.backupModel);
+    if (backupEnabled && backupModel) {
+      const backupCheck = validateModelForRole(backupModel, 'backup');
+      if (!backupCheck.valid) {
+        throw new LocalGeminiError(
+          backupCheck.error || 'Invalid backup Gemini model.',
+          400,
+          backupCheck.code || 'INVALID_MODEL_TYPE',
+          backupModel
+        );
+      }
+    }
 
-    const candidates = buildLocalFallbackOrder(primaryModel, backupModel);
+    const { systemInstruction, contents, hasNoEmojiPreference } = prepareSharedLocalPrompt(payload);
+    const startedAt = Date.now();
+    const userMessageId = payload.messageId?.trim() || `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    const candidates = buildLocalFallbackOrder(primaryModel, backupModel, backupEnabled);
     let usedModel = primaryModel;
     let fallbackUsed = false;
     let streamedAnyChunk = false;
-    let result: { content: string; promptTokens: number; completionTokens: number; totalTokens: number } | null = null;
+    let result: {
+      content: string;
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+      isEstimated: boolean;
+      usageStatus: LocalUsageStatusLabel;
+      estimationMethod?: string;
+    } | null = null;
     let lastError: any = null;
 
     for (let i = 0; i < candidates.length; i++) {
@@ -740,6 +1075,11 @@ export const LocalGeminiService = {
             if (chunk) streamedAnyChunk = true;
             callbacks?.onChunk?.(chunk);
           },
+          purpose: 'chat',
+          messageId: userMessageId,
+          isFailover: isFallback,
+          failoverFromModel: isFallback ? candidates[i - 1] : undefined,
+          baseAttempt: i + 1,
         });
         usedModel = model;
         break;
@@ -764,11 +1104,21 @@ export const LocalGeminiService = {
       throw lastError;
     }
 
+    const isFirstTurnStream = !Array.isArray(payload.history) || payload.history.length === 0;
+    const userAskedIdentityStream = /^(who\s+are\s+you|what\s+is\s+your\s+name|what\s+can\s+you\s+do|tell\s+me\s+about\s+yourself)\b/i.test(
+      (payload.message || '').trim()
+    );
+    const cleanedStreamContent = cleanAndNormalizeResponseContent(result.content, {
+      isFirstTurn: isFirstTurnStream,
+      userAskedIdentity: userAskedIdentityStream,
+      stripEmojis: hasNoEmojiPreference,
+    });
+
     const message: ChatMessage = {
       id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       conversationId: payload.conversationId || `conv-${Date.now()}`,
       role: 'assistant',
-      content: result.content,
+      content: cleanedStreamContent || result.content,
       createdAt: new Date().toISOString(),
       status: 'complete',
       metadata: {
@@ -778,6 +1128,8 @@ export const LocalGeminiService = {
         tokens: result.totalTokens,
         inputTokens: result.promptTokens,
         outputTokens: result.completionTokens,
+        tokensEstimated: result.isEstimated,
+        usageStatus: result.usageStatus,
         latencyMs: Date.now() - startedAt,
       },
     };
@@ -802,7 +1154,9 @@ export const LocalGeminiService = {
     const cfg = LocalConfigManager.getGeminiConfig();
     if (!cfg.apiKey || !userMessage.trim()) return '';
 
-    const titleModel = resolveSavedChatModel(cfg.backgroundModel || cfg.textModel);
+    const titleModel = resolveSavedChatModel(cfg.backgroundModel || undefined, cfg.textModel);
+    const titleCheck = validateModelForRole(titleModel, 'chat');
+    if (!titleCheck.valid) return '';
     const snippet = [
       `User: ${userMessage.slice(0, 300)}`,
       assistantMessage ? `Assistant: ${assistantMessage.slice(0, 200)}` : '',
@@ -813,12 +1167,13 @@ export const LocalGeminiService = {
     try {
       const res = await generateOnce({
         apiKey: cfg.apiKey,
-        model: titleModel,
+        model: titleCheck.cleaned,
         systemInstruction:
           'Write a concise 2 to 5 word title for this conversation. Output only the title without quotes or punctuation.',
         contents: [{ role: 'user', parts: [{ text: snippet }] }],
         temperature: 0.3,
         maxOutputTokens: 24,
+        purpose: 'title_generation',
       });
       return res.content.replace(/^["']|["']$/g, '').trim().slice(0, 60);
     } catch {
@@ -835,7 +1190,17 @@ export const LocalGeminiService = {
     await initVariablesStorage();
     const cfg = LocalConfigManager.getGeminiConfig();
     const apiKey = cfg.voiceApiKey || cfg.apiKey;
-    const targetModel = resolveSavedVoiceModel(payload.model);
+    const requestedVoiceModel = resolveSavedVoiceModel(payload.model, cfg.voiceModel);
+    const voiceCheck = validateModelForRole(requestedVoiceModel, 'tts');
+    if (!voiceCheck.valid) {
+      throw new LocalGeminiError(
+        voiceCheck.error || 'Choose a Voice TTS model in Settings.',
+        400,
+        voiceCheck.code || 'MODEL_NOT_SELECTED',
+        requestedVoiceModel || undefined
+      );
+    }
+    const targetModel = voiceCheck.cleaned;
 
     if (!apiKey) {
       throw new LocalGeminiError(
@@ -856,6 +1221,7 @@ export const LocalGeminiService = {
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
+    const voiceStart = Date.now();
     try {
       const res = await fetch(
         `${GEMINI_API_BASE}/models/${encodeURIComponent(targetModel)}:generateContent`,
@@ -905,6 +1271,28 @@ export const LocalGeminiService = {
         );
       }
 
+      const voiceUsage = json?.usageMetadata;
+      const hasVoiceUsage =
+        typeof voiceUsage?.promptTokenCount === 'number' &&
+        (typeof voiceUsage?.candidatesTokenCount === 'number' || typeof voiceUsage?.totalTokenCount === 'number');
+      LocalUsageTracker.recordAICall({
+        provider: 'gemini',
+        model: targetModel,
+        purpose: 'voice_tts',
+        promptTokens: hasVoiceUsage ? voiceUsage.promptTokenCount : undefined,
+        completionTokens: hasVoiceUsage
+          ? (voiceUsage.candidatesTokenCount ?? Math.max(0, (voiceUsage.totalTokenCount || 0) - voiceUsage.promptTokenCount))
+          : undefined,
+        totalTokens: hasVoiceUsage ? voiceUsage.totalTokenCount : undefined,
+        usageStatus: hasVoiceUsage ? 'VERIFIED' : 'ESTIMATED',
+        estimationMethod: hasVoiceUsage ? undefined : 'chars_div_4',
+        promptChars: cleanText.length,
+        completionChars: 0,
+        isEstimated: !hasVoiceUsage,
+        durationMs: Date.now() - voiceStart,
+        status: 'ok',
+      });
+
       const blob = pcmToWavBlob(pcmChunks, 24000, 1, 16);
       return {
         blob,
@@ -913,19 +1301,48 @@ export const LocalGeminiService = {
         provider: 'gemini',
       };
     } catch (err: any) {
-      if (err instanceof LocalGeminiError) throw err;
-      if (err?.name === 'AbortError') {
-        throw new LocalGeminiError('Voice synthesis timed out after 30 seconds.', 504, 'VOICE_TIMEOUT', targetModel);
-      }
-      throw new LocalGeminiError(
-        err?.message || 'Unable to reach Gemini Voice API.',
-        0,
-        'NETWORK_FAILURE',
-        targetModel
-      );
+      const mapped =
+        err instanceof LocalGeminiError
+          ? err
+          : err?.name === 'AbortError'
+          ? new LocalGeminiError('Voice synthesis timed out after 30 seconds.', 504, 'VOICE_TIMEOUT', targetModel)
+          : new LocalGeminiError(
+              err?.message || 'Unable to reach Gemini Voice API.',
+              0,
+              'NETWORK_FAILURE',
+              targetModel
+            );
+
+      const failedUsage = parseLocalFailedUsage(mapped.usageMetadata);
+      const isRl = mapped.status === 429 || mapped.code === 'QUOTA_EXHAUSTED';
+      LocalUsageTracker.recordAICall({
+        provider: 'gemini',
+        model: targetModel,
+        purpose: 'voice_tts',
+        promptTokens: failedUsage.promptTokens,
+        completionTokens: failedUsage.completionTokens,
+        totalTokens: failedUsage.totalTokens,
+        isEstimated: failedUsage.isEstimated,
+        usageStatus: failedUsage.usageStatus,
+        durationMs: Date.now() - voiceStart,
+        status: isRl ? 'rate_limited' : 'error',
+        errorStatusCode: mapped.status,
+        errorCode: mapped.code,
+        errorMessage: mapped.message,
+      });
+
+      throw mapped;
     } finally {
       clearTimeout(timer);
     }
+  },
+
+  getLocalUsageSummary() {
+    return LocalUsageTracker.getSummary();
+  },
+
+  resetLocalUsageSummary() {
+    LocalUsageTracker.reset();
   },
 
   async testTextConnection(customModel?: string): Promise<{
@@ -939,7 +1356,20 @@ export const LocalGeminiService = {
   }> {
     await initVariablesStorage();
     const cfg = LocalConfigManager.getGeminiConfig();
-    const model = resolveSavedChatModel(customModel, cfg.textModel);
+    const candidateModel = resolveSavedChatModel(customModel, cfg.textModel);
+    const check = validateModelForRole(candidateModel, 'chat');
+    if (!check.valid) {
+      return {
+        success: false,
+        provider: 'gemini',
+        model: candidateModel,
+        latencyMs: 0,
+        code: check.code || 'MODEL_NOT_SELECTED',
+        status: 'NOT_CONFIGURED',
+        error: check.error || 'Choose a valid Gemini chat model.',
+      };
+    }
+    const model = check.cleaned;
 
     if (!cfg.apiKey) {
       return {
@@ -997,8 +1427,22 @@ export const LocalGeminiService = {
     message?: string;
   }> {
     await initVariablesStorage();
-    const model = resolveSavedVoiceModel(customModel);
     const cfg = LocalConfigManager.getGeminiConfig();
+    const candidateModel = resolveSavedVoiceModel(customModel, cfg.voiceModel);
+    const check = validateModelForRole(candidateModel, 'tts');
+    if (!check.valid) {
+      return {
+        success: false,
+        provider: 'gemini',
+        model: candidateModel,
+        voiceId: 'Aoede (Aura)',
+        latencyMs: 0,
+        code: check.code || 'MODEL_NOT_SELECTED',
+        status: 'NOT_CONFIGURED',
+        error: check.error || 'Choose a valid Gemini TTS voice model.',
+      };
+    }
+    const model = check.cleaned;
 
     if (!cfg.voiceApiKey && !cfg.apiKey) {
       return {

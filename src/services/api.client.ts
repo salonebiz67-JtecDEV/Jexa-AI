@@ -24,7 +24,9 @@ import { isNative } from '../utils/platform';
 const isGitHubPages =
   typeof window !== 'undefined' && window.location.hostname.includes('github.io');
 
-const BUILD_TIME_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim();
+const BUILD_TIME_API_BASE = (
+  (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL || ''
+).trim();
 
 function normalizeOrigin(raw: string | undefined): string {
   const trimmed = (raw || '').trim().replace(/\/+$/, '');
@@ -129,6 +131,7 @@ export interface ProviderStatusSummary {
     provider: string;
     model: string;
     backupModel?: string;
+    backupEnabled?: boolean;
     configured: boolean;
     status?: ProviderHealthStatus;
     error?: string;
@@ -136,6 +139,7 @@ export interface ProviderStatusSummary {
   voice: {
     provider: string;
     model: string;
+    liveModel?: string;
     configured: boolean;
     voiceId?: string;
     status?: ProviderHealthStatus;
@@ -236,17 +240,22 @@ export function setAccessTokenProvider(provider: AccessTokenProvider | null): vo
   accessTokenProvider = provider;
 }
 
-async function getAuthHeaders(): Promise<Record<string, string>> {
-  if (!accessTokenProvider) return {};
+export async function getAccessToken(): Promise<string | null> {
+  if (!accessTokenProvider) return null;
   try {
     const token = await accessTokenProvider();
     if (typeof token === 'string' && token.trim()) {
-      return { Authorization: `Bearer ${token.trim()}` };
+      return token.trim();
     }
   } catch {
     // Ignore token provider lookup failures
   }
-  return {};
+  return null;
+}
+
+async function getAuthHeaders(): Promise<Record<string, string>> {
+  const token = await getAccessToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 async function fetchWithTimeout(url: string, options?: RequestInit, timeoutMs = 25000): Promise<Response> {
@@ -361,17 +370,17 @@ export interface SendMessageStreamOptions {
 function buildCleanMessagePayload(payload: SendMessagePayload, stream: boolean): SendMessagePayload {
   return {
     message: typeof payload?.message === 'string' ? payload.message : '',
+    messageId:
+      typeof payload?.messageId === 'string' && payload.messageId.trim()
+        ? payload.messageId.trim()
+        : undefined,
     conversationId: typeof payload?.conversationId === 'string' ? payload.conversationId : undefined,
     personaId: typeof payload?.personaId === 'string' ? payload.personaId : undefined,
     textProvider: payload?.textProvider,
     textModel: typeof payload?.textModel === 'string' ? payload.textModel : undefined,
     backupModel: typeof payload?.backupModel === 'string' ? payload.backupModel : undefined,
-    history: Array.isArray(payload?.history) ? payload.history.slice(-8) : undefined,
-    aboutMe: typeof payload?.aboutMe === 'string' ? payload.aboutMe.slice(0, 1500) : undefined,
-    behaviorInstructions:
-      typeof payload?.behaviorInstructions === 'string'
-        ? payload.behaviorInstructions.slice(0, 1500)
-        : undefined,
+    backupEnabled: payload?.backupEnabled !== undefined ? Boolean(payload.backupEnabled) : undefined,
+    history: Array.isArray(payload?.history) ? payload.history.slice(-40) : undefined,
     stream,
     isVoiceMode: Boolean(payload?.isVoiceMode),
     userContext: payload?.userContext,
@@ -650,11 +659,13 @@ export const ApiClient = {
         throw new ApiError(`Voice provider failed with status ${res.status}.`, res.status);
       }
       const blob = await res.blob();
+      const resolvedModel = res.headers.get('x-voice-model')?.trim() || cleanPayload.model;
+      const resolvedProvider = res.headers.get('x-voice-provider')?.trim() || 'gemini';
       return {
         blob,
         mimeType: contentType.split(';')[0] || blob.type || 'audio/wav',
-        model: cleanPayload.model,
-        provider: 'gemini',
+        model: resolvedModel,
+        provider: resolvedProvider,
       };
     }
 
@@ -750,6 +761,7 @@ export const ApiClient = {
         throw new ApiError(`Voice provider failed with status ${res.status}.`, res.status);
       }
       const blob = await res.blob();
+      const resolvedModel = res.headers.get('x-voice-model')?.trim() || cleanPayload.model;
       const objectUrl = URL.createObjectURL(blob);
       return {
         audioUrl: objectUrl,
@@ -757,7 +769,7 @@ export const ApiClient = {
         isSimulated: false,
         message: 'Voice synthesized successfully.',
         provider: 'gemini',
-        model: cleanPayload.model,
+        model: resolvedModel,
       };
     }
 
@@ -861,6 +873,7 @@ export const ApiClient = {
           provider: st.textProvider.type,
           model: st.textProvider.model,
           backupModel: st.textProvider.backupModel,
+          backupEnabled: st.textProvider.backupEnabled,
           configured: st.textProvider.isConfigured,
           status: st.textProvider.status,
           error: st.textProvider.lastError,
@@ -868,6 +881,7 @@ export const ApiClient = {
         voice: {
           provider: st.voiceProvider.type,
           model: st.voiceProvider.model,
+          liveModel: st.voiceProvider.liveModel,
           configured: st.voiceProvider.isConfigured,
           voiceId: st.voiceProvider.voiceId,
           status: st.voiceProvider.status,
@@ -918,8 +932,12 @@ export const ApiClient = {
     voiceProvider?: VoiceProviderType;
     textModel?: string;
     backupModel?: string;
+    backupEnabled?: boolean;
     voiceModel?: string;
+    liveModel?: string;
+    voiceId?: string;
     theme?: string;
+    modelSelectionUpdatedAt?: string | null;
   }): Promise<{ success: boolean; data: any }> {
     if (!hasConfiguredBackend()) {
       return { success: true, data: selection };
@@ -985,10 +1003,19 @@ export const ApiClient = {
     }
   },
 
-  // Backend-only Usage Tracker, Tools & Security Admin Endpoints
+  // Usage Tracker (Backend or Local Device Telemetry)
   async getUsageSummary(): Promise<any> {
-    const base = requireBackendConfigured('Usage telemetry');
-    return fetchJson<any>(`${base}/usage/summary`);
+    if (!hasConfiguredBackend()) {
+      return LocalGeminiService.getLocalUsageSummary();
+    }
+    try {
+      return await fetchJson<any>(`${getApiBase()}/usage/summary`);
+    } catch (err) {
+      if (shouldFallbackToLocalGemini(err)) {
+        return LocalGeminiService.getLocalUsageSummary();
+      }
+      throw err;
+    }
   },
 
   async getToolsStatus(): Promise<{ tools: any[] }> {

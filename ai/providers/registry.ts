@@ -10,13 +10,16 @@ import {
   VoiceProviderType,
   ProviderDetail,
   ProviderHealthStatus,
-  DEFAULT_CHAT_MODEL,
-  DEFAULT_BACKUP_MODEL,
-  DEFAULT_VOICE_MODEL,
-  RESILIENT_GEMINI_FALLBACK_MODELS,
-  isTtsModel,
+  ProviderError,
+  validateModelForRole,
 } from '../../shared/types/provider';
-import { AIProvidersConfig, loadAIProvidersConfig, sanitizeTextModel, sanitizeVoiceModel } from './config';
+import {
+  AIProvidersConfig,
+  loadAIProvidersConfig,
+  sanitizeTextModel,
+  sanitizeVoiceModel,
+  sanitizeLiveModel,
+} from './config';
 
 export class AIProviderRegistry {
   private static instance: AIProviderRegistry;
@@ -28,9 +31,11 @@ export class AIProviderRegistry {
 
   private activeTextModel: string;
   private activeBackupModel: string;
+  private backupEnabled: boolean;
   private activeVoiceModel: string;
+  private activeLiveModel: string;
 
-  private backupTextProvider: ITextAIProvider;
+  private backupTextProvider: ITextAIProvider | null;
   private backgroundTextProvider: ITextAIProvider;
 
   private constructor() {
@@ -38,20 +43,18 @@ export class AIProviderRegistry {
     this.defaultTextType = this.config.text.provider;
     this.activeTextModel = this.config.text.model;
     this.activeBackupModel = this.config.text.backupModel;
+    this.backupEnabled = Boolean(this.config.text.backupEnabled);
     this.activeVoiceModel = this.config.voice.model;
+    this.activeLiveModel = this.config.voice.liveModel;
 
-    const geminiText = new GeminiTextAIProvider(
-      resolveDirectGeminiModel(this.activeTextModel, DEFAULT_CHAT_MODEL)
-    );
-    const geminiBackup = new GeminiTextAIProvider(
-      resolveDirectGeminiModel(this.activeBackupModel, DEFAULT_BACKUP_MODEL)
-    );
-    const geminiBackground = new GeminiTextAIProvider(
-      resolveDirectGeminiModel(this.config.text.backgroundModel)
-    );
+    const geminiText = new GeminiTextAIProvider(resolveDirectGeminiModel(this.activeTextModel, ''));
+    const geminiBackup = this.activeBackupModel
+      ? new GeminiTextAIProvider(resolveDirectGeminiModel(this.activeBackupModel, ''))
+      : null;
+    const geminiBackground = new GeminiTextAIProvider(resolveDirectGeminiModel(this.config.text.backgroundModel, ''));
 
     const litellmText = new LiteLLMTextAIProvider(this.activeTextModel);
-    const litellmBackup = new LiteLLMTextAIProvider(this.activeBackupModel);
+    const litellmBackup = this.activeBackupModel ? new LiteLLMTextAIProvider(this.activeBackupModel) : null;
     const litellmBackground = new LiteLLMTextAIProvider(this.config.text.backgroundModel);
 
     const geminiVoice = new GeminiVoiceAIProvider(this.activeVoiceModel);
@@ -62,7 +65,9 @@ export class AIProviderRegistry {
 
     if (this.defaultTextType === 'litellm' && (litellmText.isConfigured || this.config.gateway.enforced)) {
       this.defaultTextType = 'litellm';
-      this.backupTextProvider = litellmBackup.isConfigured || this.config.gateway.enforced ? litellmBackup : litellmText;
+      this.backupTextProvider = litellmBackup && (litellmBackup.isConfigured || this.config.gateway.enforced)
+        ? litellmBackup
+        : null;
       this.backgroundTextProvider =
         litellmBackground.isConfigured || this.config.gateway.enforced ? litellmBackground : litellmText;
       if (!litellmText.isConfigured) {
@@ -72,13 +77,13 @@ export class AIProviderRegistry {
       }
     } else {
       this.defaultTextType = 'gemini';
-      this.backupTextProvider = geminiBackup.isConfigured ? geminiBackup : geminiText;
+      this.backupTextProvider = geminiBackup && geminiBackup.isConfigured ? geminiBackup : null;
       this.backgroundTextProvider = geminiBackground.isConfigured ? geminiBackground : geminiText;
     }
 
     const activePrimary = this.textProviders.get(this.defaultTextType) || geminiText;
     console.log(
-      `[AIProviderRegistry] Active text route: ${this.defaultTextType} (${activePrimary.modelName}, configured=${activePrimary.isConfigured}, enforced=${this.config.gateway.enforced}) | Backup: ${this.backupTextProvider.modelName} | Background: ${this.backgroundTextProvider.modelName} | Voice: gemini (${geminiVoice.modelName}, configured=${geminiVoice.isConfigured})`
+      `[AIProviderRegistry] Active text route: ${this.defaultTextType} (${activePrimary.modelName || 'not selected'}, configured=${activePrimary.isConfigured}, enforced=${this.config.gateway.enforced}) | Backup: ${this.backupTextProvider?.modelName || 'not selected'} (enabled=${this.backupEnabled}) | Voice: gemini (${geminiVoice.modelName || 'not selected'}, configured=${geminiVoice.isConfigured}) | Live: ${this.activeLiveModel || 'not selected'}`
     );
   }
 
@@ -149,32 +154,54 @@ export class AIProviderRegistry {
     return this.activeBackupModel;
   }
 
+  public getBackupEnabled(): boolean {
+    return this.backupEnabled;
+  }
+
   public getActiveVoiceModel(): string {
     return this.activeVoiceModel;
   }
 
-  public setSelectedModels(models: { textModel?: string; backupModel?: string; voiceModel?: string }): void {
+  public getActiveLiveModel(): string {
+    return this.activeLiveModel;
+  }
+
+  public setSelectedModels(models: {
+    textModel?: string;
+    backupModel?: string;
+    backupEnabled?: boolean;
+    voiceModel?: string;
+    liveModel?: string;
+  }): void {
     const useGateway = this.isGatewayActive() || this.isGatewayEnforced();
 
     if (models.textModel !== undefined) {
-      const clean = sanitizeTextModel(models.textModel, DEFAULT_CHAT_MODEL, 'selectedTextModel');
+      const clean = sanitizeTextModel(models.textModel, '', 'selectedTextModel', true);
       this.activeTextModel = clean;
-      this.textProviders.set('gemini', new GeminiTextAIProvider(resolveDirectGeminiModel(clean, DEFAULT_CHAT_MODEL)));
+      this.textProviders.set('gemini', new GeminiTextAIProvider(resolveDirectGeminiModel(clean, '')));
       if (useGateway || this.textProviders.get('litellm')?.isConfigured) {
         this.textProviders.set('litellm', new LiteLLMTextAIProvider(clean));
       }
     }
     if (models.backupModel !== undefined) {
-      const cleanBackup = sanitizeTextModel(models.backupModel, DEFAULT_BACKUP_MODEL, 'selectedBackupModel');
+      const cleanBackup = sanitizeTextModel(models.backupModel, '', 'selectedBackupModel', true);
       this.activeBackupModel = cleanBackup;
-      this.backupTextProvider = useGateway
-        ? new LiteLLMTextAIProvider(cleanBackup)
-        : new GeminiTextAIProvider(resolveDirectGeminiModel(cleanBackup, DEFAULT_BACKUP_MODEL));
+      this.backupTextProvider = cleanBackup
+        ? useGateway
+          ? new LiteLLMTextAIProvider(cleanBackup)
+          : new GeminiTextAIProvider(resolveDirectGeminiModel(cleanBackup, ''))
+        : null;
+    }
+    if (models.backupEnabled !== undefined) {
+      this.backupEnabled = Boolean(models.backupEnabled);
     }
     if (models.voiceModel !== undefined) {
-      const cleanVoice = sanitizeVoiceModel(models.voiceModel, DEFAULT_VOICE_MODEL, 'selectedVoiceModel');
+      const cleanVoice = sanitizeVoiceModel(models.voiceModel, '', 'selectedVoiceModel', true);
       this.activeVoiceModel = cleanVoice;
       this.voiceProviders.set('gemini', new GeminiVoiceAIProvider(cleanVoice));
+    }
+    if (models.liveModel !== undefined) {
+      this.activeLiveModel = sanitizeLiveModel(models.liveModel, '', 'selectedLiveModel', true);
     }
   }
 
@@ -187,21 +214,28 @@ export class AIProviderRegistry {
         ? 'litellm'
         : 'gemini';
 
-    if (customModel && customModel.trim()) {
-      const trimmed = customModel.trim();
-      if (isTtsModel(trimmed)) {
-        throw new Error(`TTS model '${trimmed}' cannot be used for chat.`);
+    if (customModel !== undefined) {
+      const check = validateModelForRole(customModel, 'chat');
+      if (!check.valid) {
+        throw new ProviderError(
+          check.error || 'Invalid chat model.',
+          effectiveType,
+          check.code || 'INVALID_MODEL_TYPE',
+          400,
+          customModel
+        );
       }
+
       const existing = this.textProviders.get(effectiveType);
       if (effectiveType === 'litellm') {
-        const alias = resolveLiteLLMModelAlias(trimmed);
+        const alias = resolveLiteLLMModelAlias(check.cleaned, check.cleaned);
         if (existing && existing.modelName === alias) {
           return existing;
         }
         return new LiteLLMTextAIProvider(alias);
       }
 
-      const directModel = resolveDirectGeminiModel(trimmed, DEFAULT_CHAT_MODEL);
+      const directModel = resolveDirectGeminiModel(check.cleaned, check.cleaned);
       if (existing && existing.modelName === directModel) {
         return existing;
       }
@@ -213,27 +247,29 @@ export class AIProviderRegistry {
     throw new Error('[AIProviderRegistry] Text provider unavailable.');
   }
 
-  public getBackupTextProvider(customBackupModel?: string): ITextAIProvider {
+  public getBackupTextProvider(customBackupModel?: string): ITextAIProvider | null {
     const useGateway = this.isGatewayActive() || this.isGatewayEnforced();
-    if (customBackupModel && customBackupModel.trim()) {
+    if (customBackupModel !== undefined) {
       const trimmed = customBackupModel.trim();
-      if (isTtsModel(trimmed)) {
-        return this.backupTextProvider;
+      if (!trimmed) return null;
+      const check = validateModelForRole(trimmed, 'backup');
+      if (!check.valid) {
+        return null;
       }
       if (useGateway) {
-        const alias = resolveLiteLLMModelAlias(trimmed);
-        if (this.backupTextProvider.modelName === alias) {
+        const alias = resolveLiteLLMModelAlias(check.cleaned, check.cleaned);
+        if (this.backupTextProvider && this.backupTextProvider.modelName === alias) {
           return this.backupTextProvider;
         }
         return new LiteLLMTextAIProvider(alias);
       }
-      const directModel = resolveDirectGeminiModel(trimmed, DEFAULT_BACKUP_MODEL);
-      if (this.backupTextProvider.modelName === directModel) {
+      const directModel = resolveDirectGeminiModel(check.cleaned, check.cleaned);
+      if (this.backupTextProvider && this.backupTextProvider.modelName === directModel) {
         return this.backupTextProvider;
       }
       return new GeminiTextAIProvider(directModel);
     }
-    return this.backupTextProvider || this.getTextProvider(this.defaultTextType);
+    return this.backupTextProvider;
   }
 
   public getBackgroundTextProvider(): ITextAIProvider {
@@ -254,50 +290,35 @@ export class AIProviderRegistry {
   }
 
   public getFallbackCandidateProviders(
-    excludeModels: Set<string>,
-    preferredType?: TextProviderType
+    _excludeModels: Set<string>,
+    _preferredType?: TextProviderType,
+    backupEnabledOverride?: boolean
   ): ITextAIProvider[] {
-    const useGateway = this.isGatewayActive() || this.isGatewayEnforced();
-    if (useGateway || preferredType === 'litellm') {
-      if (!this.isGatewayActive()) {
-        // Enforced gateway with missing credentials must fail closed rather than cascading
-        return [];
-      }
-      const litellmFallbacks = ['jexa-chat-backup', 'jexa-chat-background'];
-      const out: ITextAIProvider[] = [];
-      for (const alias of litellmFallbacks) {
-        if (!excludeModels.has(alias)) {
-          out.push(new LiteLLMTextAIProvider(alias));
-        }
-      }
-      return out;
-    }
-
-    const geminiClient = this.textProviders.get('gemini');
-    if (!geminiClient?.isConfigured) {
+    const isEnabled = backupEnabledOverride !== undefined ? backupEnabledOverride : this.backupEnabled;
+    if (!isEnabled) {
       return [];
     }
-
-    const candidates: ITextAIProvider[] = [];
-    for (const modelId of RESILIENT_GEMINI_FALLBACK_MODELS) {
-      if (!excludeModels.has(modelId)) {
-        candidates.push(new GeminiTextAIProvider(modelId));
-      }
-    }
-    return candidates;
+    // Strictly respect only the owner's selected backup model — never cascade into unchosen models
+    return [];
   }
 
   public getVoiceProvider(_type?: VoiceProviderType, customModel?: string): IVoiceAIProvider {
-    if (customModel && customModel.trim()) {
-      const trimmed = customModel.trim();
-      if (!isTtsModel(trimmed)) {
-        throw new Error(`Chat model '${trimmed}' cannot be used for voice synthesis.`);
+    if (customModel !== undefined) {
+      const check = validateModelForRole(customModel, 'tts');
+      if (!check.valid) {
+        throw new ProviderError(
+          check.error || 'Invalid Voice TTS model.',
+          'gemini',
+          check.code || 'INVALID_MODEL_TYPE',
+          400,
+          customModel
+        );
       }
       const existing = this.voiceProviders.get('gemini');
-      if (existing && existing.modelName === trimmed) {
+      if (existing && existing.modelName === check.cleaned) {
         return existing;
       }
-      return new GeminiVoiceAIProvider(trimmed);
+      return new GeminiVoiceAIProvider(check.cleaned);
     }
     const provider = this.voiceProviders.get('gemini');
     if (provider) return provider;
@@ -339,20 +360,21 @@ export class AIProviderRegistry {
     status?: ProviderHealthStatus;
     error?: string;
   }> {
-    if (customModel && isTtsModel(customModel)) {
+    const check = validateModelForRole(customModel ?? this.activeTextModel, 'chat');
+    if (!check.valid) {
       return {
         success: false,
         latencyMs: 0,
-        model: customModel,
-        code: 'INVALID_MODEL_TYPE',
+        model: customModel || this.activeTextModel || '',
+        code: check.code || 'INVALID_MODEL_TYPE',
         status: 'ERROR',
-        error: `Voice/TTS model '${customModel}' cannot be used as a chat model.`,
+        error: check.error,
       };
     }
 
-    const provider = this.getTextProvider(type || this.defaultTextType, customModel);
+    const provider = this.getTextProvider(type || this.defaultTextType, check.cleaned);
     if ('testConnection' in provider && typeof (provider as any).testConnection === 'function') {
-      const res = await (provider as any).testConnection(customModel);
+      const res = await (provider as any).testConnection(check.cleaned);
       const status: ProviderHealthStatus = res.success
         ? 'CONNECTED'
         : !provider.isConfigured
@@ -370,7 +392,7 @@ export class AIProviderRegistry {
     const startTime = Date.now();
     try {
       const res = await provider.generateResponse({
-        model: customModel,
+        model: check.cleaned,
         systemPrompt: 'Respond with exactly: ping',
         messages: [{ role: 'user', content: 'ping' }],
         maxTokens: 16,
@@ -381,7 +403,7 @@ export class AIProviderRegistry {
       return {
         success: false,
         latencyMs: Date.now() - startTime,
-        model: customModel || provider.modelName,
+        model: check.cleaned || provider.modelName,
         code: err.code || 'UNAVAILABLE',
         status: !provider.isConfigured ? 'NOT_CONFIGURED' : 'UNAVAILABLE',
         error: err.message,
@@ -400,25 +422,26 @@ export class AIProviderRegistry {
     error?: string;
     message?: string;
   }> {
-    if (customModel && !isTtsModel(customModel)) {
+    const check = validateModelForRole(customModel ?? this.activeVoiceModel, 'tts');
+    if (!check.valid) {
       return {
         success: false,
         latencyMs: 0,
-        model: customModel,
-        code: 'INVALID_MODEL_TYPE',
+        model: customModel || this.activeVoiceModel || '',
+        code: check.code || 'INVALID_MODEL_TYPE',
         status: 'ERROR',
-        error: `Chat model '${customModel}' cannot be used for voice. Select a TTS voice model.`,
+        error: check.error,
       };
     }
 
-    const provider = this.getVoiceProvider('gemini', customModel);
+    const provider = this.getVoiceProvider('gemini', check.cleaned);
     if ('testConnection' in provider && typeof (provider as any).testConnection === 'function') {
-      return await (provider as any).testConnection(customModel);
+      return await (provider as any).testConnection(check.cleaned);
     }
 
     const startTime = Date.now();
     try {
-      const res = await provider.synthesizeSpeech({ text: 'Hello', voiceId: 'aura', model: customModel });
+      const res = await provider.synthesizeSpeech({ text: 'Hello', voiceId: 'aura', model: check.cleaned });
       return {
         success: Boolean(res.audioUrl),
         latencyMs: Date.now() - startTime,
@@ -432,7 +455,7 @@ export class AIProviderRegistry {
       return {
         success: false,
         latencyMs: Date.now() - startTime,
-        model: customModel || provider.modelName,
+        model: check.cleaned || provider.modelName,
         code: (err as any).code || 'UNAVAILABLE',
         status: !provider.isConfigured ? 'NOT_CONFIGURED' : 'UNAVAILABLE',
         error: err.message,
@@ -446,7 +469,9 @@ export class AIProviderRegistry {
     _activeVoiceType?: VoiceProviderType,
     selectedTextModel?: string,
     selectedBackupModel?: string,
-    selectedVoiceModel?: string
+    selectedVoiceModel?: string,
+    backupEnabledOverride?: boolean,
+    selectedLiveModel?: string
   ): ProviderStatus {
     const litellmText = this.textProviders.get('litellm');
     const geminiText = this.textProviders.get('gemini');
@@ -456,29 +481,42 @@ export class AIProviderRegistry {
     const routeViaGateway = gatewayActive || this.isGatewayEnforced();
     const activeTextProvider = routeViaGateway ? litellmText : geminiText;
 
-    const currentTextModel = selectedTextModel
-      ? sanitizeTextModel(selectedTextModel, this.activeTextModel, 'statusTextModel')
-      : this.activeTextModel;
-    const currentBackupModel = selectedBackupModel
-      ? sanitizeTextModel(selectedBackupModel, this.activeBackupModel, 'statusBackupModel')
-      : this.activeBackupModel;
-    const currentVoiceModel = selectedVoiceModel
-      ? sanitizeVoiceModel(selectedVoiceModel, this.activeVoiceModel, 'statusVoiceModel')
-      : this.activeVoiceModel;
+    const currentTextModel =
+      selectedTextModel !== undefined
+        ? sanitizeTextModel(selectedTextModel, '', 'statusTextModel', true)
+        : this.activeTextModel;
+    const currentBackupModel =
+      selectedBackupModel !== undefined
+        ? sanitizeTextModel(selectedBackupModel, '', 'statusBackupModel', true)
+        : this.activeBackupModel;
+    const currentVoiceModel =
+      selectedVoiceModel !== undefined
+        ? sanitizeVoiceModel(selectedVoiceModel, '', 'statusVoiceModel', true)
+        : this.activeVoiceModel;
+    const currentLiveModel =
+      selectedLiveModel !== undefined
+        ? sanitizeLiveModel(selectedLiveModel, '', 'statusLiveModel', true)
+        : this.activeLiveModel;
+    const currentBackupEnabled =
+      backupEnabledOverride !== undefined ? Boolean(backupEnabledOverride) : this.backupEnabled;
 
-    const textStatus: ProviderHealthStatus = !activeTextProvider?.isConfigured
+    const textStatus: ProviderHealthStatus =
+      !activeTextProvider?.isConfigured || !currentTextModel
+        ? 'NOT_CONFIGURED'
+        : (activeTextProvider as any)?.lastError
+        ? 'UNAVAILABLE'
+        : 'CONNECTED';
+
+    const geminiTextStatus: ProviderHealthStatus =
+      !geminiText?.isConfigured || !currentTextModel
+        ? 'NOT_CONFIGURED'
+        : (geminiText as any)?.lastError
+        ? 'UNAVAILABLE'
+        : 'CONNECTED';
+
+    const geminiVoiceStatus: ProviderHealthStatus = !currentVoiceModel
       ? 'NOT_CONFIGURED'
-      : (activeTextProvider as any)?.lastError
-      ? 'UNAVAILABLE'
-      : 'CONNECTED';
-
-    const geminiTextStatus: ProviderHealthStatus = !geminiText?.isConfigured
-      ? 'NOT_CONFIGURED'
-      : (geminiText as any)?.lastError
-      ? 'UNAVAILABLE'
-      : 'CONNECTED';
-
-    const geminiVoiceStatus: ProviderHealthStatus = geminiVoice?.getStatus
+      : geminiVoice?.getStatus
       ? geminiVoice.getStatus()
       : !geminiVoice?.isConfigured
       ? 'NOT_CONFIGURED'
@@ -491,10 +529,11 @@ export class AIProviderRegistry {
               type: 'litellm',
               name: 'LiteLLM AI Gateway',
               isConfigured: Boolean(litellmText?.isConfigured),
-              model: resolveLiteLLMModelAlias(currentTextModel),
-              description: routeViaGateway && !gatewayActive
-                ? 'LiteLLM gateway enforced (missing LITELLM_BASE_URL or LITELLM_API_KEY)'
-                : 'Private LiteLLM gateway routing Gemini & Groq with fallback',
+              model: currentTextModel ? resolveLiteLLMModelAlias(currentTextModel, currentTextModel) : '',
+              description:
+                routeViaGateway && !gatewayActive
+                  ? 'LiteLLM gateway enforced (missing LITELLM_BASE_URL or LITELLM_API_KEY)'
+                  : 'Private LiteLLM gateway routing Gemini & Groq',
               status: textStatus,
               error: (litellmText as any)?.lastError,
             },
@@ -534,8 +573,11 @@ export class AIProviderRegistry {
         hasApiKey: Boolean(activeTextProvider?.isConfigured),
         model: currentTextModel,
         backupModel: currentBackupModel,
+        backupEnabled: currentBackupEnabled,
         status: textStatus,
-        description: gatewayActive
+        description: !currentTextModel
+          ? 'Choose a primary Gemini chat model in Settings'
+          : gatewayActive
           ? 'Private LiteLLM AI Gateway active'
           : routeViaGateway
           ? 'LiteLLM AI Gateway enforced (unconfigured)'
@@ -547,9 +589,12 @@ export class AIProviderRegistry {
         isConfigured: Boolean(geminiVoice?.isConfigured),
         hasApiKey: Boolean(geminiVoice?.isConfigured),
         model: currentVoiceModel,
+        liveModel: currentLiveModel,
         voiceId: 'Aoede / Fenrir / Kore',
         status: geminiVoiceStatus,
-        description: 'Gemini Neural Voice active',
+        description: !currentVoiceModel
+          ? 'Choose a Gemini TTS voice model in Settings'
+          : 'Gemini Neural Voice active',
         lastError: geminiVoice?.lastError,
         lastSuccessfulTest: geminiVoice?.lastSuccessfulTest,
       },
@@ -560,7 +605,10 @@ export class AIProviderRegistry {
         isConfigured: hasSupabase,
         status: hasSupabase ? 'connected' : 'unconfigured_fallback',
       },
-      isProductionReady: Boolean(activeTextProvider?.isConfigured) && Boolean(geminiVoice?.isConfigured),
+      isProductionReady:
+        Boolean(activeTextProvider?.isConfigured) &&
+        Boolean(geminiVoice?.isConfigured) &&
+        Boolean(currentTextModel),
     };
   }
 }

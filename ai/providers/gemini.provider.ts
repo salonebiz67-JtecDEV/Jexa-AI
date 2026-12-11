@@ -4,8 +4,7 @@ import {
   TextProviderType,
   ProviderError,
   formatCleanProviderError,
-  DEFAULT_CHAT_MODEL,
-  isTtsModel,
+  validateModelForRole,
 } from '../../shared/types/provider';
 import { ErrorLogService } from '../../backend/src/services/error-log.service';
 import { UsageTracker } from '../../backend/src/services/usage-tracker.service';
@@ -113,6 +112,89 @@ function estimatePromptTokens(request: TextGenerationRequest): number {
   return Math.max(1, Math.ceil((sysLen + msgLen) / 4));
 }
 
+function parseGeminiUsageMetadata(
+  usageMeta: any,
+  request: TextGenerationRequest,
+  responseText: string
+): {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  usageStatus: 'VERIFIED' | 'ESTIMATED';
+  isEstimated: boolean;
+  estimationMethod?: string;
+} {
+  const hasPrompt = typeof usageMeta?.promptTokenCount === 'number' && Number.isFinite(usageMeta.promptTokenCount);
+  const hasCandidates =
+    typeof usageMeta?.candidatesTokenCount === 'number' && Number.isFinite(usageMeta.candidatesTokenCount);
+  const hasTotal = typeof usageMeta?.totalTokenCount === 'number' && Number.isFinite(usageMeta.totalTokenCount);
+
+  if (hasPrompt && (hasCandidates || hasTotal)) {
+    const promptTokens = Math.max(0, Math.round(usageMeta.promptTokenCount));
+    const completionTokens = hasCandidates
+      ? Math.max(0, Math.round(usageMeta.candidatesTokenCount))
+      : Math.max(0, Math.round(usageMeta.totalTokenCount) - promptTokens);
+    const totalTokens = hasTotal ? Math.max(0, Math.round(usageMeta.totalTokenCount)) : promptTokens + completionTokens;
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      usageStatus: 'VERIFIED',
+      isEstimated: false,
+    };
+  }
+
+  const promptTokens = hasPrompt ? Math.max(0, Math.round(usageMeta.promptTokenCount)) : estimatePromptTokens(request);
+  const completionTokens = hasCandidates
+    ? Math.max(0, Math.round(usageMeta.candidatesTokenCount))
+    : responseText.length > 0
+    ? Math.ceil(responseText.length / 4)
+    : 0;
+  const totalTokens = hasTotal ? Math.max(0, Math.round(usageMeta.totalTokenCount)) : promptTokens + completionTokens;
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    usageStatus: 'ESTIMATED',
+    isEstimated: true,
+    estimationMethod: 'chars_div_4',
+  };
+}
+
+function parseFailedGeminiUsage(err: any): {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  usageStatus: 'VERIFIED' | 'UNKNOWN';
+  isEstimated: boolean;
+} {
+  const usageMeta = err?.usageMetadata || err?.response?.usageMetadata;
+  const hasPrompt = typeof usageMeta?.promptTokenCount === 'number' && Number.isFinite(usageMeta.promptTokenCount);
+  const hasCandidates =
+    typeof usageMeta?.candidatesTokenCount === 'number' && Number.isFinite(usageMeta.candidatesTokenCount);
+  const hasTotal = typeof usageMeta?.totalTokenCount === 'number' && Number.isFinite(usageMeta.totalTokenCount);
+
+  if (hasPrompt && (hasCandidates || hasTotal)) {
+    const promptTokens = Math.max(0, Math.round(usageMeta.promptTokenCount));
+    const completionTokens = hasCandidates
+      ? Math.max(0, Math.round(usageMeta.candidatesTokenCount))
+      : Math.max(0, Math.round(usageMeta.totalTokenCount) - promptTokens);
+    const totalTokens = hasTotal ? Math.max(0, Math.round(usageMeta.totalTokenCount)) : promptTokens + completionTokens;
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      usageStatus: 'VERIFIED',
+      isEstimated: false,
+    };
+  }
+
+  return {
+    usageStatus: 'UNKNOWN',
+    isEstimated: false,
+  };
+}
+
 function isGemini4Model(modelName: string): boolean {
   return /^gemini-4(?:-|$)/i.test((modelName || '').trim());
 }
@@ -161,19 +243,26 @@ export class GeminiTextAIProvider implements ITextAIProvider {
   public lastError?: string;
 
   constructor(customModel?: string) {
-    let rawModel = (
-      customModel ||
-      LocalConfigManager.get('TEXT_AI_MODEL') ||
-      LocalConfigManager.get('GEMINI_MODEL') ||
-      DEFAULT_CHAT_MODEL
+    const initialCandidate = (
+      customModel !== undefined
+        ? customModel
+        : LocalConfigManager.get('TEXT_AI_MODEL') ||
+          LocalConfigManager.get('GEMINI_MODEL') ||
+          LocalConfigManager.getGeminiConfig().textModel ||
+          ''
     ).trim();
 
-    if (isTtsModel(rawModel)) {
-      console.warn(`[GeminiTextAIProvider] TTS model '${rawModel}' cannot be used as a chat model. Reverting to '${DEFAULT_CHAT_MODEL}'.`);
-      rawModel = DEFAULT_CHAT_MODEL;
+    if (!initialCandidate) {
+      this.modelName = '';
+    } else {
+      const check = validateModelForRole(initialCandidate, 'chat');
+      if (!check.valid) {
+        console.warn(`[GeminiTextAIProvider] Ignoring invalid chat model '${initialCandidate}': ${check.error}`);
+        this.modelName = '';
+      } else {
+        this.modelName = check.cleaned;
+      }
     }
-
-    this.modelName = rawModel || DEFAULT_CHAT_MODEL;
     this.syncClientFromConfig(true);
   }
 
@@ -205,7 +294,7 @@ export class GeminiTextAIProvider implements ITextAIProvider {
       this.isConfigured = true;
       this.lastError = undefined;
       if (logOnInit) {
-        console.log(`[GeminiTextAIProvider] Initialized with model: ${this.modelName}`);
+        console.log(`[GeminiTextAIProvider] Initialized with model: ${this.modelName || '(not selected)'}`);
       }
       return this.ai;
     } catch (err: any) {
@@ -219,18 +308,18 @@ export class GeminiTextAIProvider implements ITextAIProvider {
   }
 
   private resolveRequestModel(requestedModel?: string): string {
-    const trimmed = (requestedModel || '').trim();
-    if (!trimmed) return this.modelName;
-    if (isTtsModel(trimmed)) {
+    const candidate = (requestedModel !== undefined ? requestedModel : this.modelName || '').trim();
+    const check = validateModelForRole(candidate, 'chat');
+    if (!check.valid) {
       throw new ProviderError(
-        `Voice/TTS model '${trimmed}' cannot be used for chat. Please select a Gemini chat model in Settings.`,
+        check.error || 'No primary chat model is selected. Open Settings to choose a model.',
         'gemini',
-        'INVALID_MODEL_TYPE',
+        check.code || 'INVALID_MODEL_TYPE',
         400,
-        trimmed
+        candidate
       );
     }
-    return trimmed;
+    return check.cleaned;
   }
 
   private formatGeminiContents(messages: TextGenerationRequest['messages']): any[] {
@@ -328,6 +417,7 @@ export class GeminiTextAIProvider implements ITextAIProvider {
   }
 
   public async generateResponse(request: TextGenerationRequest): Promise<TextGenerationResponse> {
+    const targetModel = this.resolveRequestModel(request.model);
     const aiClient = this.syncClientFromConfig();
     if (!aiClient || !this.isConfigured) {
       const missingErr = new ProviderError(
@@ -335,18 +425,20 @@ export class GeminiTextAIProvider implements ITextAIProvider {
         'gemini',
         'MISSING_CREDENTIALS',
         400,
-        this.modelName
+        targetModel
       );
       UsageTracker.recordAICall({
         provider: 'gemini',
-        model: this.resolveRequestModel(request.model),
+        model: targetModel,
         purpose: request.purpose || 'chat',
-        promptTokens: estimatePromptTokens(request),
-        completionTokens: 0,
-        isEstimated: true,
+        usageStatus: 'UNKNOWN',
         durationMs: 0,
         status: 'error',
         messageId: request.messageId,
+        attemptNumber: request.attemptNumber ?? 1,
+        isRetry: Boolean(request.isRetry),
+        isFailover: Boolean(request.isFailover),
+        failoverFromModel: request.failoverFromModel,
         errorStatusCode: 400,
         errorCode: 'MISSING_CREDENTIALS',
         errorMessage: missingErr.message,
@@ -354,7 +446,6 @@ export class GeminiTextAIProvider implements ITextAIProvider {
       throw missingErr;
     }
 
-    const targetModel = this.resolveRequestModel(request.model);
     const contents = this.formatGeminiContents(request.messages);
 
     const maxTokens = request.maxTokens ?? 4096;
@@ -400,12 +491,15 @@ export class GeminiTextAIProvider implements ITextAIProvider {
     }, 30000);
     config.abortSignal = controller.signal;
 
-    const callStartTime = Date.now();
     let lastError: any = null;
-    const estimatedPrompt = estimatePromptTokens(request);
+    const baseAttempt = request.attemptNumber ?? 1;
 
     try {
       for (let attempt = 1; attempt <= 2; attempt++) {
+        const attemptStartTime = Date.now();
+        const effectiveAttempt = baseAttempt + attempt - 1;
+        const isAttemptRetry = Boolean(request.isRetry) || attempt > 1;
+
         try {
           const response = await aiClient.models.generateContent({
             model: targetModel,
@@ -425,23 +519,25 @@ export class GeminiTextAIProvider implements ITextAIProvider {
             ? 'length'
             : 'stop';
 
-          const usageMeta = (response as any).usageMetadata;
-          const promptTokens = usageMeta?.promptTokenCount ?? estimatedPrompt;
-          const completionTokens = usageMeta?.candidatesTokenCount ?? Math.ceil((responseText.length || 20) / 4);
-          const totalTokens = usageMeta?.totalTokenCount ?? (promptTokens + completionTokens);
-          const isEstimated = !usageMeta?.promptTokenCount;
+          const parsedUsage = parseGeminiUsageMetadata((response as any).usageMetadata, request, responseText);
 
           UsageTracker.recordAICall({
             provider: 'gemini',
             model: targetModel,
             purpose: request.purpose || (hasToolCalls ? 'tool_round' : 'chat'),
-            promptTokens,
-            completionTokens,
-            totalTokens,
-            isEstimated,
-            durationMs: Date.now() - callStartTime,
+            promptTokens: parsedUsage.promptTokens,
+            completionTokens: parsedUsage.completionTokens,
+            totalTokens: parsedUsage.totalTokens,
+            isEstimated: parsedUsage.isEstimated,
+            usageStatus: parsedUsage.usageStatus,
+            estimationMethod: parsedUsage.estimationMethod,
+            durationMs: Date.now() - attemptStartTime,
             status: 'ok',
             messageId: request.messageId,
+            attemptNumber: effectiveAttempt,
+            isRetry: isAttemptRetry,
+            isFailover: Boolean(request.isFailover),
+            failoverFromModel: request.failoverFromModel,
           });
 
           return {
@@ -449,9 +545,12 @@ export class GeminiTextAIProvider implements ITextAIProvider {
             model: targetModel,
             provider: this.providerType,
             tokensUsed: {
-              prompt: promptTokens,
-              completion: completionTokens,
-              total: totalTokens,
+              prompt: parsedUsage.promptTokens,
+              completion: parsedUsage.completionTokens,
+              total: parsedUsage.totalTokens,
+              isEstimated: parsedUsage.isEstimated,
+              usageStatus: parsedUsage.usageStatus,
+              estimationMethod: parsedUsage.estimationMethod,
             },
             isMock: false,
             finishReason,
@@ -470,20 +569,61 @@ export class GeminiTextAIProvider implements ITextAIProvider {
               targetModel
             );
             lastError = timeoutErr;
+            UsageTracker.recordAICall({
+              provider: 'gemini',
+              model: targetModel,
+              purpose: request.purpose || 'chat',
+              usageStatus: 'UNKNOWN',
+              durationMs: Date.now() - attemptStartTime,
+              status: 'error',
+              messageId: request.messageId,
+              attemptNumber: effectiveAttempt,
+              isRetry: isAttemptRetry,
+              isFailover: Boolean(request.isFailover),
+              failoverFromModel: request.failoverFromModel,
+              errorStatusCode: 504,
+              errorCode: 'PROVIDER_TIMEOUT',
+              errorMessage: timeoutErr.message,
+              errorDetails: timeoutErr.message,
+            });
             break;
           }
 
           const msg = String(error?.message || '');
-
           const isThinkingConfigRejection =
             config.thinkingConfig &&
             (/thinking[-_]?config|thinking[-_]?budget|thinking_process/i.test(msg) ||
               (msg.includes('INVALID_ARGUMENT') && /thinking/i.test(msg)));
 
           if (isThinkingConfigRejection) {
+            const rejectedFormatted = formatCleanProviderError(error);
+            const rejectedUsage = parseFailedGeminiUsage(error);
+            UsageTracker.recordAICall({
+              provider: 'gemini',
+              model: targetModel,
+              purpose: request.purpose || 'chat',
+              promptTokens: rejectedUsage.promptTokens,
+              completionTokens: rejectedUsage.completionTokens,
+              totalTokens: rejectedUsage.totalTokens,
+              isEstimated: rejectedUsage.isEstimated,
+              usageStatus: rejectedUsage.usageStatus,
+              durationMs: Date.now() - attemptStartTime,
+              status: 'error',
+              messageId: request.messageId,
+              attemptNumber: effectiveAttempt,
+              isRetry: isAttemptRetry,
+              isFailover: Boolean(request.isFailover),
+              failoverFromModel: request.failoverFromModel,
+              errorStatusCode: rejectedFormatted.statusCode,
+              errorCode: rejectedFormatted.code,
+              errorMessage: rejectedFormatted.cleanMessage,
+              errorDetails: extractRawErrorDetail(error),
+            });
+
             console.warn('[GeminiTextAIProvider] API rejected thinkingConfig. Disabling thinkingConfig and retrying once...');
             GeminiTextAIProvider.supportsThinkingConfig = false;
             delete config.thinkingConfig;
+            const retryStartTime = Date.now();
             try {
               const retryResponse = await aiClient.models.generateContent({
                 model: targetModel,
@@ -501,22 +641,25 @@ export class GeminiTextAIProvider implements ITextAIProvider {
                 ? 'length'
                 : 'stop';
 
-              const retryUsage = (retryResponse as any).usageMetadata;
-              const promptTok = retryUsage?.promptTokenCount ?? estimatedPrompt;
-              const compTok = retryUsage?.candidatesTokenCount ?? Math.ceil((retryText.length || 20) / 4);
-              const totalTok = retryUsage?.totalTokenCount ?? (promptTok + compTok);
+              const retryUsage = parseGeminiUsageMetadata((retryResponse as any).usageMetadata, request, retryText);
 
               UsageTracker.recordAICall({
                 provider: 'gemini',
                 model: targetModel,
                 purpose: request.purpose || (retryHasTools ? 'tool_round' : 'chat'),
-                promptTokens: promptTok,
-                completionTokens: compTok,
-                totalTokens: totalTok,
-                isEstimated: !retryUsage?.promptTokenCount,
-                durationMs: Date.now() - callStartTime,
+                promptTokens: retryUsage.promptTokens,
+                completionTokens: retryUsage.completionTokens,
+                totalTokens: retryUsage.totalTokens,
+                isEstimated: retryUsage.isEstimated,
+                usageStatus: retryUsage.usageStatus,
+                estimationMethod: retryUsage.estimationMethod,
+                durationMs: Date.now() - retryStartTime,
                 status: 'ok',
                 messageId: request.messageId,
+                attemptNumber: effectiveAttempt + 1,
+                isRetry: true,
+                isFailover: Boolean(request.isFailover),
+                failoverFromModel: request.failoverFromModel,
               });
 
               return {
@@ -524,9 +667,12 @@ export class GeminiTextAIProvider implements ITextAIProvider {
                 model: targetModel,
                 provider: this.providerType,
                 tokensUsed: {
-                  prompt: promptTok,
-                  completion: compTok,
-                  total: totalTok,
+                  prompt: retryUsage.promptTokens,
+                  completion: retryUsage.completionTokens,
+                  total: retryUsage.totalTokens,
+                  isEstimated: retryUsage.isEstimated,
+                  usageStatus: retryUsage.usageStatus,
+                  estimationMethod: retryUsage.estimationMethod,
                 },
                 isMock: false,
                 finishReason: retryFinish,
@@ -535,9 +681,62 @@ export class GeminiTextAIProvider implements ITextAIProvider {
               };
             } catch (retryErr: any) {
               lastError = retryErr;
+              const formattedRetryErr = formatCleanProviderError(retryErr);
+              const retryFailedUsage = parseFailedGeminiUsage(retryErr);
+              UsageTracker.recordAICall({
+                provider: 'gemini',
+                model: targetModel,
+                purpose: request.purpose || 'chat',
+                promptTokens: retryFailedUsage.promptTokens,
+                completionTokens: retryFailedUsage.completionTokens,
+                totalTokens: retryFailedUsage.totalTokens,
+                isEstimated: retryFailedUsage.isEstimated,
+                usageStatus: retryFailedUsage.usageStatus,
+                durationMs: Date.now() - retryStartTime,
+                status:
+                  formattedRetryErr.code === 'QUOTA_EXHAUSTED' || formattedRetryErr.statusCode === 429
+                    ? 'rate_limited'
+                    : 'error',
+                messageId: request.messageId,
+                attemptNumber: effectiveAttempt + 1,
+                isRetry: true,
+                isFailover: Boolean(request.isFailover),
+                failoverFromModel: request.failoverFromModel,
+                errorStatusCode: formattedRetryErr.statusCode,
+                errorCode: formattedRetryErr.code,
+                errorMessage: formattedRetryErr.cleanMessage,
+                errorDetails: extractRawErrorDetail(retryErr),
+              });
             }
             break;
           }
+
+          // Record this failed provider attempt separately
+          const attemptFormatted = formatCleanProviderError(error);
+          const failedUsage = parseFailedGeminiUsage(error);
+          const isRateLimited = attemptFormatted.code === 'QUOTA_EXHAUSTED' || attemptFormatted.statusCode === 429;
+          UsageTracker.recordAICall({
+            provider: 'gemini',
+            model: targetModel,
+            purpose: request.purpose || 'chat',
+            promptTokens: failedUsage.promptTokens,
+            completionTokens: failedUsage.completionTokens,
+            totalTokens: failedUsage.totalTokens,
+            isEstimated: failedUsage.isEstimated,
+            usageStatus: failedUsage.usageStatus,
+            durationMs: Date.now() - attemptStartTime,
+            status: isRateLimited ? 'rate_limited' : 'error',
+            messageId: request.messageId,
+            attemptNumber: effectiveAttempt,
+            isRetry: isAttemptRetry,
+            isFailover: Boolean(request.isFailover),
+            failoverFromModel: request.failoverFromModel,
+            errorStatusCode: attemptFormatted.statusCode,
+            errorCode: attemptFormatted.code,
+            errorMessage: attemptFormatted.cleanMessage,
+            errorDetails: extractRawErrorDetail(error),
+            metadata: { error: attemptFormatted.cleanMessage, code: attemptFormatted.code, statusCode: attemptFormatted.statusCode },
+          });
 
           if (attempt < 2 && isTransientGeminiError(error)) {
             await waitJitteredBackoff(attempt, controller.signal);
@@ -555,27 +754,7 @@ export class GeminiTextAIProvider implements ITextAIProvider {
       }
       ErrorLogService.log('ai_provider', lastError, { provider: 'gemini', model: targetModel });
       const formatted = formatCleanProviderError(lastError);
-      const rawDetail = extractRawErrorDetail(lastError);
       this.lastError = formatted.cleanMessage;
-
-      const isRateLimited = formatted.code === 'QUOTA_EXHAUSTED' || formatted.statusCode === 429;
-      UsageTracker.recordAICall({
-        provider: 'gemini',
-        model: targetModel,
-        purpose: request.purpose || 'chat',
-        promptTokens: estimatedPrompt,
-        completionTokens: 0,
-        totalTokens: estimatedPrompt,
-        isEstimated: true,
-        durationMs: Date.now() - callStartTime,
-        status: isRateLimited ? 'rate_limited' : 'error',
-        messageId: request.messageId,
-        errorStatusCode: formatted.statusCode,
-        errorCode: formatted.code,
-        errorMessage: formatted.cleanMessage,
-        errorDetails: rawDetail,
-        metadata: { error: formatted.cleanMessage, code: formatted.code, statusCode: formatted.statusCode },
-      });
 
       throw new ProviderError(
         formatted.cleanMessage,
@@ -594,6 +773,7 @@ export class GeminiTextAIProvider implements ITextAIProvider {
     request: TextGenerationRequest,
     onChunk: (chunk: string, isLast: boolean) => void
   ): Promise<TextGenerationResponse> {
+    const targetModel = this.resolveRequestModel(request.model);
     const aiClient = this.syncClientFromConfig();
     if (!aiClient || !this.isConfigured) {
       const missingErr = new ProviderError(
@@ -601,18 +781,20 @@ export class GeminiTextAIProvider implements ITextAIProvider {
         'gemini',
         'MISSING_CREDENTIALS',
         400,
-        this.modelName
+        targetModel
       );
       UsageTracker.recordAICall({
         provider: 'gemini',
-        model: this.resolveRequestModel(request.model),
+        model: targetModel,
         purpose: request.purpose || 'chat',
-        promptTokens: estimatePromptTokens(request),
-        completionTokens: 0,
-        isEstimated: true,
+        usageStatus: 'UNKNOWN',
         durationMs: 0,
         status: 'error',
         messageId: request.messageId,
+        attemptNumber: request.attemptNumber ?? 1,
+        isRetry: Boolean(request.isRetry),
+        isFailover: Boolean(request.isFailover),
+        failoverFromModel: request.failoverFromModel,
         errorStatusCode: 400,
         errorCode: 'MISSING_CREDENTIALS',
         errorMessage: missingErr.message,
@@ -620,15 +802,15 @@ export class GeminiTextAIProvider implements ITextAIProvider {
       throw missingErr;
     }
 
-    const targetModel = this.resolveRequestModel(request.model);
-    const estimatedPrompt = estimatePromptTokens(request);
-
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       controller.abort();
     }, 30000);
 
     const streamStartTime = Date.now();
+    let streamUsageRecorded = false;
+    let activeAttempt = request.attemptNumber ?? 1;
+    let activeIsRetry = Boolean(request.isRetry);
 
     try {
       const contents = this.formatGeminiContents(request.messages);
@@ -652,6 +834,9 @@ export class GeminiTextAIProvider implements ITextAIProvider {
 
       let responseStream: any;
       for (let attempt = 1; attempt <= 2; attempt++) {
+        const attemptStart = Date.now();
+        activeAttempt = (request.attemptNumber ?? 1) + attempt - 1;
+        activeIsRetry = Boolean(request.isRetry) || attempt > 1;
         try {
           responseStream = await aiClient.models.generateContentStream({
             model: targetModel,
@@ -670,13 +855,40 @@ export class GeminiTextAIProvider implements ITextAIProvider {
             );
           }
           const msg = String(streamInitErr?.message || '');
-          if (
+          const isThinkingReject =
             config.thinkingConfig &&
             (/thinking[-_]?config|thinking[-_]?budget|thinking_process/i.test(msg) ||
-              (msg.includes('INVALID_ARGUMENT') && /thinking/i.test(msg)))
-          ) {
+              (msg.includes('INVALID_ARGUMENT') && /thinking/i.test(msg)));
+
+          if (isThinkingReject) {
+            const rejFmt = formatCleanProviderError(streamInitErr);
+            const rejUsage = parseFailedGeminiUsage(streamInitErr);
+            UsageTracker.recordAICall({
+              provider: 'gemini',
+              model: targetModel,
+              purpose: request.purpose || 'chat',
+              promptTokens: rejUsage.promptTokens,
+              completionTokens: rejUsage.completionTokens,
+              totalTokens: rejUsage.totalTokens,
+              isEstimated: rejUsage.isEstimated,
+              usageStatus: rejUsage.usageStatus,
+              durationMs: Date.now() - attemptStart,
+              status: 'error',
+              messageId: request.messageId,
+              attemptNumber: activeAttempt,
+              isRetry: activeIsRetry,
+              isFailover: Boolean(request.isFailover),
+              failoverFromModel: request.failoverFromModel,
+              errorStatusCode: rejFmt.statusCode,
+              errorCode: rejFmt.code,
+              errorMessage: rejFmt.cleanMessage,
+              errorDetails: extractRawErrorDetail(streamInitErr),
+            });
+
             GeminiTextAIProvider.supportsThinkingConfig = false;
             delete config.thinkingConfig;
+            activeAttempt += 1;
+            activeIsRetry = true;
             responseStream = await aiClient.models.generateContentStream({
               model: targetModel,
               contents,
@@ -684,7 +896,32 @@ export class GeminiTextAIProvider implements ITextAIProvider {
             });
             break;
           }
+
           if (attempt < 2 && isTransientGeminiError(streamInitErr)) {
+            const initFmt = formatCleanProviderError(streamInitErr);
+            const initUsage = parseFailedGeminiUsage(streamInitErr);
+            const isRl = initFmt.code === 'QUOTA_EXHAUSTED' || initFmt.statusCode === 429;
+            UsageTracker.recordAICall({
+              provider: 'gemini',
+              model: targetModel,
+              purpose: request.purpose || 'chat',
+              promptTokens: initUsage.promptTokens,
+              completionTokens: initUsage.completionTokens,
+              totalTokens: initUsage.totalTokens,
+              isEstimated: initUsage.isEstimated,
+              usageStatus: initUsage.usageStatus,
+              durationMs: Date.now() - attemptStart,
+              status: isRl ? 'rate_limited' : 'error',
+              messageId: request.messageId,
+              attemptNumber: activeAttempt,
+              isRetry: activeIsRetry,
+              isFailover: Boolean(request.isFailover),
+              failoverFromModel: request.failoverFromModel,
+              errorStatusCode: initFmt.statusCode,
+              errorCode: initFmt.code,
+              errorMessage: initFmt.cleanMessage,
+              errorDetails: extractRawErrorDetail(streamInitErr),
+            });
             await waitJitteredBackoff(attempt, controller.signal);
             if (!controller.signal.aborted) {
               continue;
@@ -722,22 +959,26 @@ export class GeminiTextAIProvider implements ITextAIProvider {
       onChunk('', true);
       this.lastError = undefined;
 
-      const promptTokens = usageMeta?.promptTokenCount ?? estimatedPrompt;
-      const completionTokens = usageMeta?.candidatesTokenCount ?? Math.ceil(fullText.length / 4);
-      const totalTokens = usageMeta?.totalTokenCount ?? (promptTokens + completionTokens);
-      const isEstimated = !usageMeta?.promptTokenCount;
+      const parsedUsage = parseGeminiUsageMetadata(usageMeta, request, fullText);
+      streamUsageRecorded = true;
 
       UsageTracker.recordAICall({
         provider: 'gemini',
         model: targetModel,
         purpose: request.purpose || 'chat',
-        promptTokens,
-        completionTokens,
-        totalTokens,
-        isEstimated,
+        promptTokens: parsedUsage.promptTokens,
+        completionTokens: parsedUsage.completionTokens,
+        totalTokens: parsedUsage.totalTokens,
+        isEstimated: parsedUsage.isEstimated,
+        usageStatus: parsedUsage.usageStatus,
+        estimationMethod: parsedUsage.estimationMethod,
         durationMs: Date.now() - streamStartTime,
         status: 'ok',
         messageId: request.messageId,
+        attemptNumber: activeAttempt,
+        isRetry: activeIsRetry,
+        isFailover: Boolean(request.isFailover),
+        failoverFromModel: request.failoverFromModel,
       });
 
       return {
@@ -745,9 +986,12 @@ export class GeminiTextAIProvider implements ITextAIProvider {
         model: targetModel,
         provider: this.providerType,
         tokensUsed: {
-          prompt: promptTokens,
-          completion: completionTokens,
-          total: totalTokens,
+          prompt: parsedUsage.promptTokens,
+          completion: parsedUsage.completionTokens,
+          total: parsedUsage.totalTokens,
+          isEstimated: parsedUsage.isEstimated,
+          usageStatus: parsedUsage.usageStatus,
+          estimationMethod: parsedUsage.estimationMethod,
         },
         isMock: false,
         finishReason: rawFinishReason === 'MAX_TOKENS' ? 'length' : 'stop',
@@ -763,23 +1007,26 @@ export class GeminiTextAIProvider implements ITextAIProvider {
         );
         ErrorLogService.log('ai_provider', timeoutErr, { provider: 'gemini', model: targetModel, stream: true });
         this.lastError = timeoutErr.message;
-        UsageTracker.recordAICall({
-          provider: 'gemini',
-          model: targetModel,
-          purpose: request.purpose || 'chat',
-          promptTokens: estimatedPrompt,
-          completionTokens: 0,
-          totalTokens: estimatedPrompt,
-          isEstimated: true,
-          durationMs: Date.now() - streamStartTime,
-          status: 'error',
-          messageId: request.messageId,
-          errorStatusCode: 504,
-          errorCode: 'PROVIDER_TIMEOUT',
-          errorMessage: timeoutErr.message,
-          errorDetails: timeoutErr.message,
-          metadata: { timeout: true },
-        });
+        if (!streamUsageRecorded) {
+          UsageTracker.recordAICall({
+            provider: 'gemini',
+            model: targetModel,
+            purpose: request.purpose || 'chat',
+            usageStatus: 'UNKNOWN',
+            durationMs: Date.now() - streamStartTime,
+            status: 'error',
+            messageId: request.messageId,
+            attemptNumber: activeAttempt,
+            isRetry: activeIsRetry,
+            isFailover: Boolean(request.isFailover),
+            failoverFromModel: request.failoverFromModel,
+            errorStatusCode: 504,
+            errorCode: 'PROVIDER_TIMEOUT',
+            errorMessage: timeoutErr.message,
+            errorDetails: timeoutErr.message,
+            metadata: { timeout: true },
+          });
+        }
         throw timeoutErr;
       }
 
@@ -792,24 +1039,32 @@ export class GeminiTextAIProvider implements ITextAIProvider {
       const rawDetail = extractRawErrorDetail(error);
       this.lastError = formatted.cleanMessage;
 
-      const isRateLimited = formatted.code === 'QUOTA_EXHAUSTED' || formatted.statusCode === 429;
-      UsageTracker.recordAICall({
-        provider: 'gemini',
-        model: targetModel,
-        purpose: request.purpose || 'chat',
-        promptTokens: estimatedPrompt,
-        completionTokens: 0,
-        totalTokens: estimatedPrompt,
-        isEstimated: true,
-        durationMs: Date.now() - streamStartTime,
-        status: isRateLimited ? 'rate_limited' : 'error',
-        messageId: request.messageId,
-        errorStatusCode: formatted.statusCode,
-        errorCode: formatted.code,
-        errorMessage: formatted.cleanMessage,
-        errorDetails: rawDetail,
-        metadata: { error: formatted.cleanMessage, code: formatted.code, statusCode: formatted.statusCode },
-      });
+      if (!streamUsageRecorded) {
+        const isRateLimited = formatted.code === 'QUOTA_EXHAUSTED' || formatted.statusCode === 429;
+        const failedUsage = parseFailedGeminiUsage(error);
+        UsageTracker.recordAICall({
+          provider: 'gemini',
+          model: targetModel,
+          purpose: request.purpose || 'chat',
+          promptTokens: failedUsage.promptTokens,
+          completionTokens: failedUsage.completionTokens,
+          totalTokens: failedUsage.totalTokens,
+          isEstimated: failedUsage.isEstimated,
+          usageStatus: failedUsage.usageStatus,
+          durationMs: Date.now() - streamStartTime,
+          status: isRateLimited ? 'rate_limited' : 'error',
+          messageId: request.messageId,
+          attemptNumber: activeAttempt,
+          isRetry: activeIsRetry,
+          isFailover: Boolean(request.isFailover),
+          failoverFromModel: request.failoverFromModel,
+          errorStatusCode: formatted.statusCode,
+          errorCode: formatted.code,
+          errorMessage: formatted.cleanMessage,
+          errorDetails: rawDetail,
+          metadata: { error: formatted.cleanMessage, code: formatted.code, statusCode: formatted.statusCode },
+        });
+      }
 
       throw new ProviderError(
         formatted.cleanMessage,

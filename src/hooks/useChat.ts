@@ -6,12 +6,10 @@ import {
   Conversation,
   AIActivityStatus,
   WebSearchResultItem,
+  validateModelForRole,
 } from '../../shared/types';
-import {
-  getAboutMe,
-  getBehaviorInstructions,
-  safeStorage,
-} from '../services/storage';
+import { getModelSelection } from '../../shared/config/model-selection';
+import { safeStorage } from '../services/storage';
 import { deriveConversationTitle, localChatDb } from '../services/localChatDb';
 import { AudioPlayer } from '../services/audioPlayer';
 import { showToast } from '../services/toast';
@@ -223,13 +221,26 @@ export function useChat() {
     ) => {
       if (!finalMessage || isSending) return;
 
+      const modelSelection = getModelSelection();
+      const primaryCheck = validateModelForRole(modelSelection.primaryChatModel, 'chat');
+      if (!primaryCheck.valid) {
+        showToast(
+          primaryCheck.error || 'Choose a primary Gemini chat model in Settings before chatting.',
+          'error'
+        );
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('jexa:open-settings', { detail: { section: 'ai-models' } }));
+        }
+        return;
+      }
+
       const cleanPersona = typeof options?.personaId === 'string' ? options.personaId : undefined;
       const sourceMessages = options?.baseMessages ?? messages;
 
-      // Capture last 8 valid messages BEFORE sending the current turn
+      // Pass meaningful conversation history (rolling summary + older retrieval + recent verbatim managed by brain)
       const historyPayload: ClientHistoryMessage[] = sourceMessages
         .filter((m) => m.status !== 'error' && (m.role === 'user' || m.role === 'assistant') && m.content.trim())
-        .slice(-8)
+        .slice(-40)
         .map((m) => ({
           role: m.role as 'user' | 'assistant',
           content: m.content,
@@ -249,12 +260,19 @@ export function useChat() {
         safeStorage.setItem(ACTIVE_CONV_STORAGE_KEY, activeConvId);
       }
 
+      let turnMessageId =
+        [...sourceMessages].reverse().find((m) => m.role === 'user')?.id ||
+        (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+
       if (!options?.skipUserSave) {
         const savedUserMsg = await localChatDb.addMessage(activeConvId, {
           role: 'user',
           content: finalMessage,
           status: 'complete',
         });
+        turnMessageId = savedUserMsg.id;
 
         setMessages((prev) => [...prev.filter((m) => m.id !== savedUserMsg.id), savedUserMsg]);
         const updatedConvsAfterSend = await localChatDb.listConversations();
@@ -286,8 +304,9 @@ export function useChat() {
       resetSilenceTimer();
 
       try {
-        const savedTextModel = safeStorage.getItem('jexa_text_model') || undefined;
-        const savedBackupModel = safeStorage.getItem('jexa_backup_model') || undefined;
+        const savedTextModel = primaryCheck.cleaned;
+        const savedBackupModel = modelSelection.backupChatModel || undefined;
+        const backupEnabled = Boolean(modelSelection.backupEnabled);
 
         let accumulatedStreamContent = '';
         const streamingAssistantId = `streaming-assistant-${Date.now()}`;
@@ -299,14 +318,14 @@ export function useChat() {
         const response = await ApiClient.sendMessageStream(
           {
             conversationId: activeConvId,
+            messageId: turnMessageId,
             message: finalMessage,
             history: historyPayload,
-            aboutMe: getAboutMe(),
-            behaviorInstructions: getBehaviorInstructions(),
             personaId: cleanPersona,
             textProvider: 'gemini',
             textModel: savedTextModel,
             backupModel: savedBackupModel,
+            backupEnabled,
           },
           {
             onStatusUpdate(status, details) {
@@ -459,7 +478,12 @@ export function useChat() {
         });
 
         let userHelpMessage = err.message || 'Gemini failed to respond. Please try again.';
-        if (err.code === 'NETWORK_FAILURE') {
+        if (err.code === 'MODEL_NOT_SELECTED' || err.code === 'INVALID_MODEL_TYPE' || err.code === 'RETIRED_MODEL') {
+          userHelpMessage = err.message || 'Choose a valid primary Gemini chat model in Settings.';
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('jexa:open-settings', { detail: { section: 'ai-models' } }));
+          }
+        } else if (err.code === 'NETWORK_FAILURE') {
           userHelpMessage = 'Cannot reach server. Please check your internet connection and tap Retry.';
         } else if (err.code === 'REQUEST_TIMEOUT') {
           userHelpMessage = 'Cannot reach server (request timed out). Tap Retry to try again.';

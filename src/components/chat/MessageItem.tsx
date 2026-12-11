@@ -14,12 +14,10 @@ import {
   Globe,
   ThumbsUp,
   ThumbsDown,
-  BookmarkPlus,
   X,
 } from 'lucide-react';
 import { ChatMessage, Project } from '../../../shared/types';
 import { cleanAndNormalizeResponseContent, repairUnclosedMarkdown } from '../../../ai/brain/response-cleaner';
-import { appendToAboutMe } from '../../services/storage';
 import { showToast } from '../../services/toast';
 import { AudioPlaybackStatus } from '../../services/audioPlayer';
 import { MessageSources } from './MessageSources';
@@ -31,6 +29,8 @@ interface MessageItemProps {
   isRegenerating?: boolean;
   audioStatus?: AudioPlaybackStatus;
   voiceError?: string | null;
+  audioCached?: boolean | null;
+  audioModel?: string | null;
   onRegenerate?: (messageId?: string) => void;
   onSpeak?: (message: ChatMessage) => void;
   onShare?: (text: string, message?: ChatMessage) => void;
@@ -65,6 +65,8 @@ export const MessageItem: React.FC<MessageItemProps> = ({
   isRegenerating = false,
   audioStatus = 'idle',
   voiceError = null,
+  audioCached = null,
+  audioModel = null,
   onRegenerate,
   onSpeak,
   onShare,
@@ -76,7 +78,6 @@ export const MessageItem: React.FC<MessageItemProps> = ({
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showTelemetryPopup, setShowTelemetryPopup] = useState(false);
   const [feedback, setFeedback] = useState<'liked' | 'disliked' | null>(null);
-  const [savedInfoState, setSavedInfoState] = useState<'idle' | 'saved' | 'duplicate' | 'full'>('idle');
   const telemetryRef = useRef<HTMLDivElement>(null);
 
   const isUser = message.role === 'user';
@@ -114,24 +115,6 @@ export const MessageItem: React.FC<MessageItemProps> = ({
       document.removeEventListener('keydown', handleEsc);
     };
   }, [showTelemetryPopup]);
-
-  const handleSaveToMyInfo = () => {
-    const cleanText = message.content
-      .replace(/\[web\s+search\s+requested\]\s*/gi, '')
-      .trim();
-    const res = appendToAboutMe(cleanText);
-    if (res.alreadyFull) {
-      setSavedInfoState('full');
-      showToast('About me is full (1,500 chars)', 'info');
-    } else if (res.duplicate) {
-      setSavedInfoState('duplicate');
-      showToast('Already saved in About me', 'info');
-    } else {
-      setSavedInfoState('saved');
-      showToast('Saved to About me', 'success');
-    }
-    setTimeout(() => setSavedInfoState('idle'), 2500);
-  };
 
   const handleLike = () => {
     setFeedback((prev) => (prev === 'liked' ? null : 'liked'));
@@ -735,36 +718,6 @@ export const MessageItem: React.FC<MessageItemProps> = ({
                 {message.content.replace(/\[web\s+search\s+requested\]\s*/gi, '').trim()}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={handleSaveToMyInfo}
-              title="Append this message to About me in Settings"
-              className={`min-h-[44px] inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] active:scale-95 transition-all cursor-pointer ${
-                savedInfoState === 'saved'
-                  ? 'text-emerald-300 bg-emerald-500/15 opacity-100'
-                  : savedInfoState === 'full'
-                  ? 'text-amber-300 bg-amber-500/15 opacity-100'
-                  : savedInfoState === 'duplicate'
-                  ? 'text-cyan-300 bg-cyan-500/15 opacity-100'
-                  : 'text-slate-500 hover:text-slate-200 hover:bg-white/[0.05] opacity-0 group-hover:opacity-100 focus:opacity-100'
-              }`}
-            >
-              {savedInfoState === 'saved' ? (
-                <>
-                  <Check className="w-3 h-3 text-emerald-400" />
-                  <span>Saved to my info</span>
-                </>
-              ) : savedInfoState === 'full' ? (
-                <span>About me limit reached (1,500 chars)</span>
-              ) : savedInfoState === 'duplicate' ? (
-                <span>Already in About me</span>
-              ) : (
-                <>
-                  <BookmarkPlus className="w-3 h-3" />
-                  <span>Save to my info</span>
-                </>
-              )}
-            </button>
           </div>
         ) : message.status === 'error' ? (
           <div className="p-3.5 rounded-2xl bg-rose-950/30 border border-rose-500/30 text-rose-200 text-xs flex items-start justify-between gap-3 shadow-sm max-w-lg min-w-0">
@@ -1023,36 +976,6 @@ export const MessageItem: React.FC<MessageItemProps> = ({
                     </button>
                   )}
 
-                  {/* Save to my info */}
-                  <button
-                    type="button"
-                    onClick={handleSaveToMyInfo}
-                    title="Save this text to About me"
-                    className={`min-h-[44px] inline-flex items-center gap-1 px-2.5 rounded-xl active:scale-95 transition-all cursor-pointer ${
-                      savedInfoState === 'saved'
-                        ? 'text-emerald-300 bg-emerald-500/15'
-                        : savedInfoState === 'full'
-                        ? 'text-amber-300 bg-amber-500/15'
-                        : savedInfoState === 'duplicate'
-                        ? 'text-cyan-300 bg-cyan-500/15'
-                        : 'hover:text-white hover:bg-white/[0.06]'
-                    }`}
-                    aria-label="Save to my info"
-                  >
-                    {savedInfoState === 'saved' ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                        <span className="text-[11px] font-medium whitespace-nowrap">Saved</span>
-                      </>
-                    ) : savedInfoState === 'full' ? (
-                      <span className="text-[11px] font-medium whitespace-nowrap">Full</span>
-                    ) : savedInfoState === 'duplicate' ? (
-                      <span className="text-[11px] font-medium whitespace-nowrap">Saved</span>
-                    ) : (
-                      <BookmarkPlus className="w-4 h-4" />
-                    )}
-                  </button>
-
                   {/* Add to Project */}
                   {projects.length > 0 && onAddToProject && (
                     <div className="relative">
@@ -1157,6 +1080,19 @@ export const MessageItem: React.FC<MessageItemProps> = ({
                               {formatLatency(message.metadata?.latencyMs)}
                             </span>
                           </div>
+                          {(audioModel || typeof audioCached === 'boolean') && (
+                            <div className="flex items-center justify-between gap-2 pt-0.5 border-t border-white/[0.05]">
+                              <span className="text-slate-400">Speaker audio</span>
+                              <span className="font-mono text-right">
+                                <span className={audioCached ? 'text-emerald-300' : 'text-cyan-300'}>
+                                  {audioCached ? 'Cached' : 'Synthesized'}
+                                </span>
+                                {audioModel ? (
+                                  <span className="text-slate-400"> · {formatShortModelName(audioModel)}</span>
+                                ) : null}
+                              </span>
+                            </div>
+                          )}
                           {message.metadata?.fallbackUsed && (
                             <div className="pt-1 text-[10px] text-amber-300">
                               Answered via backup model

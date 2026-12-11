@@ -48,6 +48,10 @@ export class VoiceController {
         if (audioBuf) {
           res.set('Content-Type', mimeType);
           res.set('Content-Length', String(audioBuf.length));
+          if (result.model) {
+            res.set('X-Voice-Model', result.model);
+          }
+          res.set('X-Voice-Provider', result.provider || 'gemini');
           res.status(200).send(audioBuf);
           return;
         }

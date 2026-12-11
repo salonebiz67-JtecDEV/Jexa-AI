@@ -40,8 +40,9 @@ import {
   PluginItem,
   RemoteDevice,
   ChatMessage,
-  DEFAULT_VOICE_MODEL,
+  validateModelForRole,
 } from '../../shared/types';
+import { getModelSelection } from '../../shared/config/model-selection';
 import cyberLandscapeImg from '../assets/images/image_cyber_landscape_1790783143139.jpg';
 import abstractNeuralImg from '../assets/images/image_abstract_neural_1790783155459.jpg';
 import creativeWorkspaceImg from '../assets/images/image_creative_workspace_1790783168148.jpg';
@@ -73,7 +74,22 @@ export const ChatPage: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(() => {
     return typeof window !== 'undefined' && window.location.pathname.toLowerCase().endsWith('/settings');
   });
+  const [settingsInitialSection, setSettingsInitialSection] = useState<
+    'ai-models' | 'voice-speech' | 'variables' | 'developer-tools' | 'memory' | 'general'
+  >('ai-models');
   const [serverUnreachable, setServerUnreachable] = useState(false);
+
+  useEffect(() => {
+    const handleOpenSettings = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.section) {
+        setSettingsInitialSection(detail.section);
+      }
+      setSettingsOpen(true);
+    };
+    window.addEventListener('jexa:open-settings', handleOpenSettings);
+    return () => window.removeEventListener('jexa:open-settings', handleOpenSettings);
+  }, []);
 
   // Voice engine error & fallback notification banner
   const [voiceNotification, setVoiceNotification] = useState<{
@@ -384,7 +400,7 @@ export const ChatPage: React.FC = () => {
     },
   ]);
 
-  // Live Voice Mode hook with real-time audio, speech recognition, and conversation sync
+  // Live Voice Mode hook with real bidirectional Gemini Live API and conversation sync
   const liveVoice = useLiveVoice({
     conversationId: currentConversationId,
     onVoiceReplyReceived: () => {
@@ -392,6 +408,9 @@ export const ChatPage: React.FC = () => {
     },
     onUserSpoke: () => {
       refreshMessages();
+    },
+    onConversationCreated: (cid) => {
+      selectConversation(cid);
     },
   });
 
@@ -582,8 +601,19 @@ export const ChatPage: React.FC = () => {
         }
       }
 
-      const activeVoiceModel = safeStorage.getItem('jexa_voice_model') || DEFAULT_VOICE_MODEL;
-      const activeVoiceName = safeStorage.getItem('jexa_voice_name') || 'aura';
+      const modelSelection = getModelSelection();
+      const ttsCheck = validateModelForRole(modelSelection.voiceTtsModel, 'tts');
+      if (!ttsCheck.valid) {
+        showToast(
+          ttsCheck.error || 'Choose a Voice TTS model in Settings > Voice & Speech first.',
+          'error'
+        );
+        setSettingsInitialSection('voice-speech');
+        setSettingsOpen(true);
+        return;
+      }
+      const activeVoiceModel = ttsCheck.cleaned;
+      const activeVoiceName = modelSelection.voicePersona || 'aura';
 
       const cleanText = (message.content || '')
         .replace(/[*#`_\[\]()]/g, '')
@@ -608,11 +638,17 @@ export const ChatPage: React.FC = () => {
         );
 
         if (cached?.blob && cached.blob.size > 0) {
-          await AudioPlayer.playBlob(cached.blob, message.id);
+          AudioPlayer.recordCacheHit();
+          await AudioPlayer.playBlob(cached.blob, message.id, {
+            cached: true,
+            model: cached.actualModel || cached.model || activeVoiceModel,
+          });
           return;
         }
 
-        // 2. Fetch fresh audio from Gemini TTS and save in IndexedDB
+        // 2. Cache miss -> synthesize once via Gemini TTS and persist keyed by requested model
+        AudioPlayer.recordCacheMiss();
+        AudioPlayer.recordSynthesisRequest();
         AudioPlayer.setLoading(message.id);
 
         const synth = await ApiClient.synthesizeVoiceBlob({
@@ -622,11 +658,14 @@ export const ChatPage: React.FC = () => {
           model: activeVoiceModel,
         });
 
+        const resolvedModel = synth.model || activeVoiceModel;
+
         await localChatDb.saveCachedAudio({
           messageId: message.id,
           conversationId: message.conversationId || currentConversationId || '',
           voiceId: activeVoiceName,
-          model: synth.model || activeVoiceModel,
+          model: activeVoiceModel,
+          actualModel: resolvedModel,
           text: cleanText,
           blob: synth.blob,
           mimeType: synth.mimeType,
@@ -638,7 +677,10 @@ export const ChatPage: React.FC = () => {
           return;
         }
 
-        await AudioPlayer.playBlob(synth.blob, message.id);
+        await AudioPlayer.playBlob(synth.blob, message.id, {
+          cached: false,
+          model: resolvedModel,
+        });
       } catch (err: any) {
         console.warn('[ChatPage] Gemini voice playback error:', err?.message || err);
         const errMsg = err?.message || '';
@@ -650,8 +692,15 @@ export const ChatPage: React.FC = () => {
           errMsg.includes('quota') ||
           errMsg.includes('RESOURCE_EXHAUSTED');
 
+        const isTimeout =
+          err?.status === 504 ||
+          err?.code === 'VOICE_TIMEOUT' ||
+          errMsg.includes('timed out');
+
         const cleanMessage = is429
           ? 'Gemini Voice quota reached. Try switching the voice model in Settings or try again shortly.'
+          : isTimeout
+          ? 'Voice synthesis timed out after 20 seconds. Please try again.'
           : err?.status === 401 || err?.status === 403
           ? 'Gemini authentication failed. Check GEMINI_API_KEY.'
           : err?.status === 404
@@ -944,6 +993,7 @@ export const ChatPage: React.FC = () => {
       {/* Clean Consumer Settings Dialog with Back Button */}
       <SettingsDialog
         isOpen={settingsOpen}
+        initialSection={settingsInitialSection}
         onClose={() => setSettingsOpen(false)}
         onClearHistory={handleClearHistory}
         liveDebugStats={liveVoice.debugStats}
@@ -973,6 +1023,8 @@ export const ChatPage: React.FC = () => {
         onInterrupt={liveVoice.interruptAiSpeech}
         onRetry={liveVoice.retryConnection}
         debugStats={liveVoice.debugStats}
+        saveMode={liveVoice.saveMode}
+        onChangeSaveMode={liveVoice.setSaveMode}
       />
 
       {/* Global Toast Notifications */}

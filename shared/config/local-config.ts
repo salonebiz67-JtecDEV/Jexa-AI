@@ -1,10 +1,9 @@
 import {
-  DEFAULT_BACKUP_MODEL,
-  DEFAULT_BACKGROUND_MODEL,
-  DEFAULT_CHAT_MODEL,
-  DEFAULT_VOICE_MODEL,
+  isLiveModel,
+  isRetiredGeminiModel,
   isTtsModel,
 } from '../types/provider';
+import { getModelSelection } from './model-selection';
 
 export interface ConfigSource {
   name: string;
@@ -18,8 +17,10 @@ export interface GeminiLocalConfig {
   voiceApiKey?: string;
   textModel: string;
   backupModel: string;
+  backupEnabled: boolean;
   backgroundModel: string;
   voiceModel: string;
+  liveModel: string;
   voiceName: string;
   temperature: number;
   maxTokens: number;
@@ -151,6 +152,8 @@ class LocalConfigManagerImpl {
   }
 
   public getGeminiConfig(): GeminiLocalConfig {
+    const selection = getModelSelection();
+
     const apiKey =
       this.get('GEMINI_API_KEY') ||
       this.get('TEXT_AI_API_KEY') ||
@@ -163,28 +166,52 @@ class LocalConfigManagerImpl {
       apiKey;
 
     const rawTextModel =
+      selection.primaryChatModel ||
       this.get('TEXT_AI_MODEL') ||
       this.get('GEMINI_MODEL') ||
-      DEFAULT_CHAT_MODEL;
-    const textModel = isTtsModel(rawTextModel) ? DEFAULT_CHAT_MODEL : rawTextModel;
+      '';
+    const textModel =
+      rawTextModel && !isTtsModel(rawTextModel) && !isLiveModel(rawTextModel) && !isRetiredGeminiModel(rawTextModel)
+        ? rawTextModel
+        : '';
 
     const rawBackupModel =
+      selection.backupChatModel ||
       this.get('TEXT_AI_BACKUP_MODEL') ||
-      DEFAULT_BACKUP_MODEL;
-    const backupModel = isTtsModel(rawBackupModel) ? DEFAULT_BACKUP_MODEL : rawBackupModel;
+      this.get('BACKUP_AI_MODEL') ||
+      '';
+    const backupModel =
+      rawBackupModel && !isTtsModel(rawBackupModel) && !isLiveModel(rawBackupModel) && !isRetiredGeminiModel(rawBackupModel)
+        ? rawBackupModel
+        : '';
 
-    const rawBackgroundModel =
-      this.get('BACKGROUND_AI_MODEL') ||
-      DEFAULT_BACKGROUND_MODEL;
-    const backgroundModel = isTtsModel(rawBackgroundModel) ? DEFAULT_BACKGROUND_MODEL : rawBackgroundModel;
+    const rawBackupEnabled = this.get('BACKUP_AI_ENABLED');
+    const backupEnabled =
+      rawBackupEnabled !== undefined
+        ? rawBackupEnabled.toLowerCase() === 'true'
+        : selection.backupEnabled;
+
+    const rawBackgroundModel = this.get('BACKGROUND_AI_MODEL') || '';
+    const backgroundModel =
+      rawBackgroundModel && !isTtsModel(rawBackgroundModel) && !isLiveModel(rawBackgroundModel) && !isRetiredGeminiModel(rawBackgroundModel)
+        ? rawBackgroundModel
+        : '';
 
     const rawVoiceModel =
+      selection.voiceTtsModel ||
       this.get('VOICE_AI_MODEL') ||
       this.get('GEMINI_VOICE_MODEL') ||
-      DEFAULT_VOICE_MODEL;
-    const voiceModel = isTtsModel(rawVoiceModel) ? rawVoiceModel : DEFAULT_VOICE_MODEL;
+      '';
+    const voiceModel = rawVoiceModel && isTtsModel(rawVoiceModel) ? rawVoiceModel : '';
 
-    const voiceName = this.get('VOICE_AI_VOICE_ID') || 'aura';
+    const rawLiveModel =
+      selection.liveVoiceModel ||
+      this.get('LIVE_AI_MODEL') ||
+      this.get('GEMINI_LIVE_MODEL') ||
+      '';
+    const liveModel = rawLiveModel && isLiveModel(rawLiveModel) ? rawLiveModel : '';
+
+    const voiceName = selection.voicePersona || this.get('VOICE_AI_VOICE_ID') || 'aura';
 
     const parsedTemp = parseFloat(this.get('TEXT_AI_TEMPERATURE') || '0.7');
     const temperature = Number.isFinite(parsedTemp) ? parsedTemp : 0.7;
@@ -197,8 +224,10 @@ class LocalConfigManagerImpl {
       voiceApiKey,
       textModel,
       backupModel,
+      backupEnabled,
       backgroundModel,
       voiceModel,
+      liveModel,
       voiceName,
       temperature,
       maxTokens,

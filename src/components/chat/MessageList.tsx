@@ -135,9 +135,20 @@ export const MessageList: React.FC<MessageListProps> = ({
       >
         {messages.map((message) => {
           const isThisAudioActive = audioState.activeMessageId === message.id;
+          const isLastPlaybackMsg = audioState.lastPlaybackMessageId === message.id;
           const messageAudioStatus = isThisAudioActive ? audioState.status : 'idle';
           const messageVoiceError =
             audioState.errorMessageId === message.id ? audioState.error : null;
+          const messageAudioCached = isThisAudioActive
+            ? audioState.activeAudioCached
+            : isLastPlaybackMsg
+            ? audioState.lastPlaybackCached
+            : null;
+          const messageAudioModel = isThisAudioActive
+            ? audioState.activeAudioModel
+            : isLastPlaybackMsg
+            ? audioState.lastPlaybackModel
+            : null;
 
           return (
             <MessageItem
@@ -148,6 +159,8 @@ export const MessageList: React.FC<MessageListProps> = ({
               isRegenerating={isSending && regeneratingMessageId === message.id}
               audioStatus={messageAudioStatus}
               voiceError={messageVoiceError}
+              audioCached={messageAudioCached}
+              audioModel={messageAudioModel}
               onSpeak={onSpeak}
               onRegenerate={onRegenerate}
               onShare={onShare}

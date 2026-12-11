@@ -12,6 +12,7 @@ export interface CachedAudioEntry {
   conversationId: string;
   voiceId: string;
   model: string;
+  actualModel?: string;
   textHash: string;
   blob: Blob;
   mimeType: string;
@@ -431,6 +432,7 @@ export const localChatDb = {
     conversationId: string;
     voiceId: string;
     model: string;
+    actualModel?: string;
     text: string;
     blob: Blob;
     mimeType?: string;
@@ -448,6 +450,7 @@ export const localChatDb = {
       conversationId: params.conversationId || '',
       voiceId: (params.voiceId || 'default').trim().toLowerCase(),
       model: (params.model || 'default').trim().toLowerCase(),
+      actualModel: (params.actualModel || params.model || 'default').trim().toLowerCase(),
       textHash,
       blob: params.blob,
       mimeType: params.mimeType || params.blob.type || 'audio/wav',
@@ -503,6 +506,27 @@ export const localChatDb = {
       store.delete(key);
     }
     await txDone(tx);
+  },
+
+  async getAudioCacheStats(): Promise<{ entryCount: number; totalBytes: number }> {
+    const db = await openDatabase();
+    if (!db || !db.objectStoreNames.contains(AUDIO_CACHE_STORE)) {
+      let totalBytes = 0;
+      for (const entry of fallbackAudioCache.values()) {
+        totalBytes += entry.blob?.size || 0;
+      }
+      return { entryCount: fallbackAudioCache.size, totalBytes };
+    }
+
+    const tx = db.transaction(AUDIO_CACHE_STORE, 'readonly');
+    const items = await reqToPromise<CachedAudioEntry[]>(tx.objectStore(AUDIO_CACHE_STORE).getAll());
+    await txDone(tx);
+
+    let totalBytes = 0;
+    for (const entry of items || []) {
+      totalBytes += entry.blob?.size || 0;
+    }
+    return { entryCount: (items || []).length, totalBytes };
   },
 
   async searchConversations(

@@ -7,6 +7,12 @@ import apiRoutes from './backend/src/routes/api.routes';
 import { errorHandler } from './backend/src/middleware/error.middleware';
 import { securityHeadersMiddleware } from './backend/src/middleware/security-headers.middleware';
 import { AIProviderRegistry } from './ai/providers/registry';
+import { WebSocketServer } from 'ws';
+import {
+  LiveVoiceBridge,
+  authorizeLiveWebSocketUpgrade,
+  rejectWebSocketUpgrade,
+} from './backend/src/services/live-voice.service';
 
 // Load environment variables
 dotenv.config();
@@ -145,6 +151,7 @@ export function createApp(options: { includeErrorHandler?: boolean } = {}) {
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Cache-Control'],
+    exposedHeaders: ['X-Voice-Model', 'X-Voice-Provider'],
     maxAge: 86400,
   }));
 
@@ -227,6 +234,45 @@ export async function startServer() {
     console.log(`[Server] Stateless API mode active (device-local persistence)`);
     console.log(`[Server] Ready`);
     console.log(`=========================================`);
+  });
+
+  // Attach bidirectional Gemini Live WebSocket bridge at /api/live
+  const liveWss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+  LiveVoiceBridge.attachToWebSocketServer(liveWss);
+  const configuredWsOrigins = parseAllowedCorsOrigins();
+
+  server.on('upgrade', async (req, socket, head) => {
+    let pathname = '/';
+    try {
+      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+      rejectWebSocketUpgrade(socket, 400, 'Malformed WebSocket URL.');
+      return;
+    }
+
+    if (pathname !== '/api/live') {
+      // Let any other handlers (or close unknown sockets if not Vite HMR)
+      if (!pathname.startsWith('/vite') && !pathname.startsWith('/@vite')) {
+        socket.destroy();
+      }
+      return;
+    }
+
+    const origin = req.headers.origin;
+    if (!isOriginAllowed(origin, isProd, configuredWsOrigins)) {
+      rejectWebSocketUpgrade(socket, 403, `Origin '${origin}' not allowed.`);
+      return;
+    }
+
+    const authCheck = await authorizeLiveWebSocketUpgrade(req);
+    if (!authCheck.allowed) {
+      rejectWebSocketUpgrade(socket, authCheck.statusCode, authCheck.message || 'Unauthorized.');
+      return;
+    }
+
+    liveWss.handleUpgrade(req, socket, head, (ws) => {
+      liveWss.emit('connection', ws, req);
+    });
   });
 
   // Graceful shutdown handling

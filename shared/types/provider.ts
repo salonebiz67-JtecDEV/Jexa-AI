@@ -18,10 +18,11 @@ export const DEFAULT_CHAT_MODEL = 'gemini-3.8-flash';
 export const DEFAULT_BACKUP_MODEL = 'gemini-3.7-flash';
 export const DEFAULT_BACKGROUND_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_VOICE_MODEL = 'gemini-3.8-flash-lite-tts';
+export const DEFAULT_LIVE_MODEL = 'gemini-3.8-live';
 
 export const FREE_GEMINI_CHAT_MODELS: GeminiModelOption[] = [
-  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen', badge: 'new, fast coding' },
-  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash', badge: 'default', isDefault: true },
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen', badge: 'fast coding' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash' },
   { id: 'gemini-3.7-flash', label: 'gemini-3.7-flash' },
   { id: 'gemini-3.6-flash', label: 'gemini-3.6-flash' },
   { id: 'gemini-3.5-flash', label: 'gemini-3.5-flash' },
@@ -40,13 +41,120 @@ export const RESILIENT_GEMINI_FALLBACK_MODELS: string[] = [
 ];
 
 export const FREE_GEMINI_VOICE_MODELS: GeminiModelOption[] = [
-  { id: 'gemini-3.8-flash-lite-tts', label: 'gemini-3.8-flash-lite-tts', badge: 'default', isDefault: true },
-  { id: 'gemini-3.8-flash-tts', label: 'gemini-3.8-flash-tts' },
+  { id: 'gemini-3.8-flash-lite-tts', label: 'gemini-3.8-flash-lite-tts', badge: 'tts' },
+  { id: 'gemini-3.8-flash-tts', label: 'gemini-3.8-flash-tts', badge: 'tts' },
 ];
+
+export const FREE_GEMINI_LIVE_MODELS: GeminiModelOption[] = [
+  { id: 'gemini-3.8-live', label: 'gemini-3.8-live', badge: 'live audio' },
+  { id: 'gemini-3.8-live-extended-thinking', label: 'gemini-3.8-live-extended-thinking', badge: 'extended thinking' },
+];
+
+export type ModelRole = 'chat' | 'backup' | 'tts' | 'live';
+
+const VALID_MODEL_ID_REGEX = /^[a-zA-Z0-9._:/-]{1,120}$/;
 
 export function isTtsModel(modelId?: string | null): boolean {
   if (!modelId || typeof modelId !== 'string') return false;
   return /(?:^|[-_\s])tts(?:$|[-_\s])|tts$/i.test(modelId.trim());
+}
+
+export function isLiveModel(modelId?: string | null): boolean {
+  if (!modelId || typeof modelId !== 'string') return false;
+  const trimmed = modelId.trim();
+  if (!trimmed || isTtsModel(trimmed)) return false;
+  return /(?:^|[-_\s])live(?:$|[-_\s])|native[-_]audio|bidi/i.test(trimmed);
+}
+
+export function isRetiredGeminiModel(modelId?: string | null): boolean {
+  if (!modelId || typeof modelId !== 'string') return false;
+  const clean = modelId.trim().replace(/^models\//i, '').toLowerCase();
+  return /^gemini-(?:1\.5|2\.0|2\.5)(?:[-.]|$)/i.test(clean);
+}
+
+export function validateModelForRole(
+  modelId: string | undefined | null,
+  role: ModelRole
+): {
+  valid: boolean;
+  cleaned: string;
+  code?: 'MODEL_NOT_SELECTED' | 'INVALID_MODEL_ID' | 'RETIRED_MODEL' | 'INVALID_MODEL_TYPE';
+  error?: string;
+} {
+  const cleaned = typeof modelId === 'string' ? modelId.trim() : '';
+  if (!cleaned) {
+    const roleLabel =
+      role === 'chat'
+        ? 'primary chat'
+        : role === 'backup'
+        ? 'backup chat'
+        : role === 'tts'
+        ? 'Voice TTS'
+        : 'Live Voice';
+    return {
+      valid: false,
+      cleaned: '',
+      code: 'MODEL_NOT_SELECTED',
+      error: `No ${roleLabel} model is selected. Open Settings to choose a model.`,
+    };
+  }
+
+  if (!VALID_MODEL_ID_REGEX.test(cleaned)) {
+    return {
+      valid: false,
+      cleaned,
+      code: 'INVALID_MODEL_ID',
+      error: `Model ID '${cleaned}' contains invalid characters or exceeds 120 characters.`,
+    };
+  }
+
+  if (isRetiredGeminiModel(cleaned)) {
+    return {
+      valid: false,
+      cleaned,
+      code: 'RETIRED_MODEL',
+      error: `Model '${cleaned}' is retired/unsupported. Choose an active Gemini 3.x or Gemini 4 model.`,
+    };
+  }
+
+  if (role === 'tts' && !isTtsModel(cleaned)) {
+    return {
+      valid: false,
+      cleaned,
+      code: 'INVALID_MODEL_TYPE',
+      error: `Model '${cleaned}' is not a TTS voice model. Choose a Gemini TTS model (ending in -tts).`,
+    };
+  }
+
+  if (role === 'live' && !isLiveModel(cleaned)) {
+    return {
+      valid: false,
+      cleaned,
+      code: 'INVALID_MODEL_TYPE',
+      error: `Model '${cleaned}' is not a Live audio model. Choose a Gemini Live model (e.g. gemini-3.8-live).`,
+    };
+  }
+
+  if (role === 'chat' || role === 'backup') {
+    if (isTtsModel(cleaned)) {
+      return {
+        valid: false,
+        cleaned,
+        code: 'INVALID_MODEL_TYPE',
+        error: `Voice/TTS model '${cleaned}' cannot be used for chat.`,
+      };
+    }
+    if (isLiveModel(cleaned)) {
+      return {
+        valid: false,
+        cleaned,
+        code: 'INVALID_MODEL_TYPE',
+        error: `Live Voice model '${cleaned}' cannot be used for standard text chat.`,
+      };
+    }
+  }
+
+  return { valid: true, cleaned };
 }
 
 export type ProviderHealthStatus =
@@ -84,6 +192,7 @@ export interface ProviderStatus {
     hasApiKey: boolean;
     model: string;
     backupModel?: string;
+    backupEnabled?: boolean;
     status: ProviderHealthStatus;
     description?: string;
     lastError?: string;
@@ -98,6 +207,7 @@ export interface ProviderStatus {
     isConfigured: boolean;
     hasApiKey: boolean;
     model: string;
+    liveModel?: string;
     voiceId?: string;
     status: ProviderHealthStatus;
     description?: string;

@@ -5,8 +5,7 @@ import {
   VoiceProviderType,
   VoiceHealthResponse,
   ProviderError,
-  DEFAULT_VOICE_MODEL,
-  isTtsModel,
+  validateModelForRole,
 } from '../../../shared/types/provider';
 import { UsageTracker } from './usage-tracker.service';
 
@@ -21,20 +20,21 @@ export class VoiceService {
   public static async synthesizeSpeech(request: VoiceSynthesisRequest): Promise<VoiceSynthesisResponse> {
     const registry = AIProviderRegistry.getInstance();
 
-    const targetModel =
-      (typeof request.model === 'string' && request.model.trim()) ||
-      registry.getActiveVoiceModel() ||
-      DEFAULT_VOICE_MODEL;
+    const candidateModel = (
+      request.model !== undefined ? request.model : registry.getActiveVoiceModel() || ''
+    ).trim();
 
-    if (!isTtsModel(targetModel)) {
+    const check = validateModelForRole(candidateModel, 'tts');
+    if (!check.valid) {
       throw new ProviderError(
-        `Chat model '${targetModel}' cannot be used for voice. Select a Gemini TTS voice model in Settings.`,
+        check.error || 'No Voice TTS model is selected. Open Settings to choose a TTS voice model.',
         'gemini',
-        'INVALID_MODEL_TYPE',
+        check.code || 'MODEL_NOT_SELECTED',
         400,
-        targetModel
+        candidateModel
       );
     }
+    const targetModel = check.cleaned;
 
     const runWithTimeout = async <T>(promise: Promise<T>, timeoutMs = 20000): Promise<T> => {
       let timer: NodeJS.Timeout;
@@ -66,35 +66,59 @@ export class VoiceService {
         20000
       );
 
-      const textTokens = Math.ceil((request.text?.length || 0) / 4);
-      UsageTracker.recordAICall({
-        provider: 'gemini',
-        model: res.model || targetModel,
-        purpose: 'voice_tts',
-        promptTokens: textTokens,
-        completionTokens: 0,
-        totalTokens: textTokens,
-        isEstimated: true,
-        durationMs: Date.now() - voiceStartTime,
-        status: 'ok',
-      });
-
       return res;
     } catch (primaryErr: any) {
-      console.warn(`[VoiceService] Gemini voice synthesis failed (${targetModel}):`, primaryErr.message);
+      const is429 =
+        primaryErr?.statusCode === 429 ||
+        primaryErr?.code === 'QUOTA_EXHAUSTED' ||
+        (primaryErr?.message || '').includes('429') ||
+        (primaryErr?.message || '').includes('RESOURCE_EXHAUSTED') ||
+        (primaryErr?.message || '').includes('quota');
 
-      const textTokens = Math.ceil((request.text?.length || 0) / 4);
-      UsageTracker.recordAICall({
-        provider: 'gemini',
-        model: targetModel,
-        purpose: 'voice_tts',
-        promptTokens: textTokens,
-        completionTokens: 0,
-        totalTokens: textTokens,
-        isEstimated: true,
-        durationMs: Date.now() - voiceStartTime,
-        status: primaryErr?.statusCode === 429 || primaryErr?.code === 'QUOTA_EXHAUSTED' ? 'rate_limited' : 'error',
-      });
+      const isTimeout =
+        primaryErr?.code === 'VOICE_TIMEOUT' ||
+        (primaryErr?.message || '').includes('timed out') ||
+        (primaryErr?.message || '').includes('timeout');
+
+      if (!is429 && !isTimeout) {
+        console.warn(`[VoiceService] Gemini voice synthesis failed (${targetModel}):`, primaryErr.message);
+      } else {
+        console.warn(`[VoiceService] Gemini voice synthesis ${isTimeout ? 'timed out' : 'quota exhausted'} (${targetModel}).`);
+      }
+
+      if (isTimeout) {
+        UsageTracker.recordAICall({
+          provider: 'gemini',
+          model: targetModel,
+          purpose: 'voice_tts',
+          usageStatus: 'UNKNOWN',
+          durationMs: Date.now() - voiceStartTime,
+          status: 'error',
+          errorStatusCode: 504,
+          errorCode: 'VOICE_TIMEOUT',
+          errorMessage: primaryErr?.message || 'Voice synthesis timed out after 20 seconds.',
+        });
+        throw new ProviderError(
+          'Voice synthesis timed out after 20 seconds.',
+          'gemini',
+          'VOICE_TIMEOUT',
+          504,
+          targetModel
+        );
+      }
+
+      if (is429) {
+        if (primaryErr instanceof ProviderError) {
+          throw primaryErr;
+        }
+        throw new ProviderError(
+          `Gemini Voice (${targetModel}) quota exhausted. Try again shortly or pick another voice model in Settings.`,
+          'gemini',
+          'QUOTA_EXHAUSTED',
+          429,
+          targetModel
+        );
+      }
 
       if (primaryErr instanceof ProviderError) {
         throw primaryErr;
@@ -121,7 +145,7 @@ export class VoiceService {
       gemini: {
         configured: Boolean(gemini?.isConfigured),
         provider: 'gemini',
-        model: gemini?.modelName || DEFAULT_VOICE_MODEL,
+        model: gemini?.modelName || '',
       },
     };
   }
@@ -143,19 +167,20 @@ export class VoiceService {
     latencyMs: number;
     message: string;
   }> {
-    if (customModel && !isTtsModel(customModel)) {
+    const registry = AIProviderRegistry.getInstance();
+    const candidateModel = (customModel !== undefined ? customModel : registry.getActiveVoiceModel() || '').trim();
+    const check = validateModelForRole(candidateModel, 'tts');
+    if (!check.valid) {
       throw new ProviderError(
-        `Chat model '${customModel}' cannot be used for voice. Select a Gemini TTS voice model.`,
+        check.error || 'No Voice TTS model is selected. Open Settings to choose a TTS voice model.',
         'gemini',
-        'INVALID_MODEL_TYPE',
+        check.code || 'MODEL_NOT_SELECTED',
         400,
-        customModel
+        candidateModel
       );
     }
-
-    const registry = AIProviderRegistry.getInstance();
-    const provider = registry.getVoiceProvider('gemini', customModel);
-    const targetModel = customModel?.trim() || provider.modelName;
+    const targetModel = check.cleaned;
+    const provider = registry.getVoiceProvider('gemini', targetModel);
 
     if (!provider || !provider.isConfigured) {
       throw new ProviderError(

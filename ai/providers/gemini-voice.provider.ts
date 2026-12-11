@@ -6,8 +6,7 @@ import {
   VoiceSynthesisResponse,
   ProviderError,
   ProviderHealthStatus,
-  DEFAULT_VOICE_MODEL,
-  isTtsModel,
+  validateModelForRole,
 } from '../../shared/types/provider';
 import { UsageTracker } from '../../backend/src/services/usage-tracker.service';
 import { LocalConfigManager } from '../../shared/config/local-config';
@@ -48,19 +47,27 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
   public lastSuccessfulTest?: { timestamp: string; latencyMs: number };
 
   constructor(customModel?: string) {
-    let rawModel = (
-      customModel ||
-      LocalConfigManager.get('VOICE_AI_MODEL') ||
-      LocalConfigManager.get('GEMINI_VOICE_MODEL') ||
-      DEFAULT_VOICE_MODEL
+    const initialCandidate = (
+      customModel !== undefined
+        ? customModel
+        : LocalConfigManager.get('VOICE_AI_MODEL') ||
+          LocalConfigManager.get('GEMINI_VOICE_MODEL') ||
+          LocalConfigManager.getGeminiConfig().voiceModel ||
+          ''
     ).trim();
 
-    if (!isTtsModel(rawModel)) {
-      console.warn(`[GeminiVoiceAIProvider] Non-TTS model '${rawModel}' cannot be used for voice. Reverting to '${DEFAULT_VOICE_MODEL}'.`);
-      rawModel = DEFAULT_VOICE_MODEL;
+    if (!initialCandidate) {
+      this.modelName = '';
+    } else {
+      const check = validateModelForRole(initialCandidate, 'tts');
+      if (!check.valid) {
+        console.warn(`[GeminiVoiceAIProvider] Ignoring invalid voice model '${initialCandidate}': ${check.error}`);
+        this.modelName = '';
+      } else {
+        this.modelName = check.cleaned;
+      }
     }
 
-    this.modelName = rawModel;
     this.syncClientFromConfig(true);
   }
 
@@ -98,7 +105,7 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
       this.lastError = undefined;
       this.lastErrorCode = undefined;
       if (logOnInit) {
-        console.log(`[GeminiVoiceAIProvider] Initialized with model: ${this.modelName}`);
+        console.log(`[GeminiVoiceAIProvider] Initialized with model: ${this.modelName || '(not selected)'}`);
       }
       return this.ai;
     } catch (err: any) {
@@ -113,29 +120,30 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
   }
 
   private resolveVoiceModel(requestedModel?: string): string {
-    const trimmed = (requestedModel || '').trim();
-    if (!trimmed) return this.modelName;
-    if (!isTtsModel(trimmed)) {
+    const candidate = (requestedModel !== undefined ? requestedModel : this.modelName || '').trim();
+    const check = validateModelForRole(candidate, 'tts');
+    if (!check.valid) {
       throw new ProviderError(
-        `Chat model '${trimmed}' cannot be used for voice synthesis. Please select a Gemini TTS voice model in Settings.`,
+        check.error || 'No Voice TTS model is selected. Open Settings to choose a TTS voice model.',
         'gemini',
-        'INVALID_MODEL_TYPE',
+        check.code || 'INVALID_MODEL_TYPE',
         400,
-        trimmed
+        candidate
       );
     }
-    return trimmed;
+    return check.cleaned;
   }
 
   public isQuotaExhausted(model?: string): boolean {
     const target = model || this.modelName;
+    if (!target) return false;
     const until = this.quotaExhaustedByModel.get(target) || 0;
     return Date.now() < until;
   }
 
   public getStatus(): ProviderHealthStatus {
     const aiClient = this.syncClientFromConfig();
-    if (!this.isConfigured || !aiClient) return 'NOT_CONFIGURED';
+    if (!this.isConfigured || !aiClient || !this.modelName) return 'NOT_CONFIGURED';
     if (this.isQuotaExhausted() || this.lastErrorCode === 'QUOTA_EXHAUSTED') return 'QUOTA_EXHAUSTED';
     if (this.lastErrorCode === 'AUTHENTICATION_ERROR') return 'AUTHENTICATION_ERROR';
     if (this.lastErrorCode === 'MODEL_NOT_FOUND') return 'MODEL_NOT_FOUND';
@@ -177,49 +185,104 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
     const startTime = Date.now();
     try {
       const voiceMap: Record<string, string> = {
-        aura: 'Aoede',
-        'aura-jexa-serene': 'Aoede',
-        atlas: 'Fenrir',
-        lyra: 'Kore',
-        puck: 'Puck',
-        charon: 'Charon',
-      };
-      const requestedVoice = (request.voiceId || 'aura').toLowerCase();
-      const voiceName = voiceMap[requestedVoice] || 'Aoede';
+      aura: 'Aoede',
+      'aura-jexa-serene': 'Aoede',
+      atlas: 'Fenrir',
+      lyra: 'Kore',
+      puck: 'Puck',
+      charon: 'Charon',
+    };
+    const requestedVoice = (request.voiceId || 'aura').toLowerCase();
+    const voiceName = voiceMap[requestedVoice] || 'Aoede';
 
-      const cleanText = request.text.replace(/[*#`_\[\]]/g, '').trim();
-      if (!cleanText) {
-        throw new ProviderError('No valid text provided for speech synthesis.', 'gemini', 'INVALID_INPUT', 400);
-      }
+    const cleanText = request.text.replace(/[*#`_\[\]]/g, '').trim();
+    if (!cleanText) {
+      throw new ProviderError('No valid text provided for speech synthesis.', 'gemini', 'INVALID_INPUT', 400);
+    }
 
-      const responseStream = await aiClient.models.generateContentStream({
-        model: targetModel,
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: cleanText }],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
+      const modelsToTry = [targetModel];
+      let lastError: any = null;
+      let successfulModel = targetModel;
+      let pcmChunks: Buffer[] = [];
+      let streamUsageMeta: any = null;
+
+      for (let i = 0; i < modelsToTry.length; i++) {
+        const modelCandidate = modelsToTry[i];
+        const isFailoverCandidate = i > 0;
+        if (this.isQuotaExhausted(modelCandidate)) {
+          continue;
+        }
+        const attemptStart = Date.now();
+        try {
+          const responseStream = await aiClient.models.generateContentStream({
+            model: modelCandidate,
+            contents: [
+              {
+                role: 'user',
+                parts: [{ text: cleanText }],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
             },
-          },
-        },
-      });
+          });
 
-      const pcmChunks: Buffer[] = [];
-      for await (const chunk of responseStream) {
-        const candidate = chunk.candidates?.[0];
-        const data = candidate?.content?.parts?.[0]?.inlineData?.data;
-        if (data) {
-          pcmChunks.push(Buffer.from(data, 'base64'));
+          const chunks: Buffer[] = [];
+          let candidateUsage: any = null;
+          for await (const chunk of responseStream) {
+            if ((chunk as any)?.usageMetadata) {
+              candidateUsage = (chunk as any).usageMetadata;
+            }
+            const candidate = chunk.candidates?.[0];
+            const data = candidate?.content?.parts?.[0]?.inlineData?.data;
+            if (data) {
+              chunks.push(Buffer.from(data, 'base64'));
+            }
+          }
+
+          if (chunks.length > 0) {
+            pcmChunks = chunks;
+            successfulModel = modelCandidate;
+            streamUsageMeta = candidateUsage;
+            break;
+          }
+        } catch (attemptErr: any) {
+          lastError = attemptErr;
+          const errStr = `${attemptErr.message || ''} ${attemptErr.status || ''} ${attemptErr.statusCode || ''}`;
+          const is429 = attemptErr.status === 429 || attemptErr.statusCode === 429 || errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota');
+          if (is429) {
+            this.quotaExhaustedByModel.set(modelCandidate, Date.now() + 10 * 60 * 1000);
+          }
+          const attemptUsage = attemptErr?.usageMetadata;
+          const hasAttUsage = typeof attemptUsage?.promptTokenCount === 'number' && typeof attemptUsage?.candidatesTokenCount === 'number';
+          UsageTracker.recordAICall({
+            provider: 'gemini',
+            model: modelCandidate,
+            purpose: 'voice_tts',
+            promptTokens: hasAttUsage ? attemptUsage.promptTokenCount : undefined,
+            completionTokens: hasAttUsage ? attemptUsage.candidatesTokenCount : undefined,
+            totalTokens: hasAttUsage ? attemptUsage.totalTokenCount : undefined,
+            usageStatus: hasAttUsage ? 'VERIFIED' : 'UNKNOWN',
+            durationMs: Date.now() - attemptStart,
+            status: is429 ? 'rate_limited' : 'error',
+            attemptNumber: i + 1,
+            isRetry: isFailoverCandidate,
+            isFailover: isFailoverCandidate,
+            failoverFromModel: isFailoverCandidate ? targetModel : undefined,
+            errorStatusCode: Number(attemptErr?.status || attemptErr?.statusCode) || (is429 ? 429 : 500),
+            errorCode: is429 ? 'QUOTA_EXHAUSTED' : attemptErr?.code || 'VOICE_SYNTHESIS_ERROR',
+            errorMessage: attemptErr?.message || 'Voice synthesis attempt failed.',
+          });
         }
       }
 
       if (pcmChunks.length === 0) {
+        if (lastError) throw lastError;
         throw new ProviderError(
           'Gemini voice synthesis returned empty audio data.',
           'gemini',
@@ -245,15 +308,28 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
       this.lastErrorCode = undefined;
       this.lastError = undefined;
 
+      const hasVerifiedVoiceUsage =
+        typeof streamUsageMeta?.promptTokenCount === 'number' &&
+        (typeof streamUsageMeta?.candidatesTokenCount === 'number' || typeof streamUsageMeta?.totalTokenCount === 'number');
+
       UsageTracker.recordAICall({
         provider: 'gemini',
-        model: targetModel,
+        model: successfulModel,
         purpose: 'voice_tts',
+        promptTokens: hasVerifiedVoiceUsage ? streamUsageMeta.promptTokenCount : undefined,
+        completionTokens: hasVerifiedVoiceUsage
+          ? (streamUsageMeta.candidatesTokenCount ?? Math.max(0, (streamUsageMeta.totalTokenCount || 0) - streamUsageMeta.promptTokenCount))
+          : undefined,
+        totalTokens: hasVerifiedVoiceUsage ? streamUsageMeta.totalTokenCount : undefined,
+        usageStatus: hasVerifiedVoiceUsage ? 'VERIFIED' : 'ESTIMATED',
+        estimationMethod: hasVerifiedVoiceUsage ? undefined : 'chars_div_4',
         promptChars: cleanText.length,
         completionChars: Math.round(durationSeconds * 20),
-        isEstimated: true,
+        isEstimated: !hasVerifiedVoiceUsage,
         durationMs: latencyMs,
         status: 'ok',
+        isFailover: successfulModel !== targetModel,
+        failoverFromModel: successfulModel !== targetModel ? targetModel : undefined,
       });
 
       return {
@@ -265,7 +341,7 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
         isSimulated: false,
         message: 'Speech synthesized successfully via Gemini Neural TTS.',
         provider: this.providerType,
-        model: targetModel,
+        model: successfulModel,
       };
     } catch (error: any) {
       const errStatus = Number(error?.status || error?.statusCode) || 500;
@@ -274,20 +350,6 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
       const promptChars = (request.text || '').length;
 
       if (error instanceof ProviderError) {
-        UsageTracker.recordAICall({
-          provider: 'gemini',
-          model: targetModel,
-          purpose: 'voice_tts',
-          promptChars,
-          completionTokens: 0,
-          isEstimated: true,
-          durationMs: latencyMs,
-          status: error.statusCode === 429 ? 'rate_limited' : 'error',
-          errorStatusCode: error.statusCode,
-          errorCode: error.code,
-          errorMessage: error.message,
-          errorDetails: error.message,
-        });
         throw error;
       }
 
@@ -302,28 +364,9 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
         errStr.includes('Quota exceeded');
 
       if (is429) {
-        let cooldownMs = 12 * 60 * 60 * 1000;
-        const matchSec = error.message?.match(/retry(?:\s+in|\s+after)?\s+(\d+(?:\.\d+)?)\s*s/i);
-        if (matchSec && parseFloat(matchSec[1])) {
-          cooldownMs = parseFloat(matchSec[1]) * 1000;
-        }
-        this.quotaExhaustedByModel.set(targetModel, Date.now() + cooldownMs);
+        this.quotaExhaustedByModel.set(targetModel, Date.now() + 5 * 60 * 1000);
         this.lastErrorCode = 'QUOTA_EXHAUSTED';
-        this.lastError = `Gemini Voice (${targetModel}) quota exhausted. Try again later or pick another voice model in Settings.`;
-        UsageTracker.recordAICall({
-          provider: 'gemini',
-          model: targetModel,
-          purpose: 'voice_tts',
-          promptChars,
-          completionTokens: 0,
-          isEstimated: true,
-          durationMs: latencyMs,
-          status: 'rate_limited',
-          errorStatusCode: 429,
-          errorCode: 'QUOTA_EXHAUSTED',
-          errorMessage: this.lastError,
-          errorDetails: error.message || this.lastError,
-        });
+        this.lastError = `Gemini Voice (${targetModel}) quota exhausted. Try again shortly or pick another voice model in Settings.`;
         throw new ProviderError(
           this.lastError,
           'gemini',
@@ -336,20 +379,6 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
       if (error.status === 401 || error.status === 403 || errStr.includes('401') || errStr.includes('API_KEY_INVALID')) {
         this.lastErrorCode = 'AUTHENTICATION_ERROR';
         this.lastError = 'Gemini authentication failed. Verify GEMINI_API_KEY.';
-        UsageTracker.recordAICall({
-          provider: 'gemini',
-          model: targetModel,
-          purpose: 'voice_tts',
-          promptChars,
-          completionTokens: 0,
-          isEstimated: true,
-          durationMs: latencyMs,
-          status: 'error',
-          errorStatusCode: 401,
-          errorCode: 'AUTHENTICATION_ERROR',
-          errorMessage: this.lastError,
-          errorDetails: error.message || this.lastError,
-        });
         throw new ProviderError(
           this.lastError,
           'gemini',
@@ -362,20 +391,6 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
       if (error.status === 404 || errStr.includes('404') || errStr.includes('not found')) {
         this.lastErrorCode = 'MODEL_NOT_FOUND';
         this.lastError = `The selected voice model '${targetModel}' was not found.`;
-        UsageTracker.recordAICall({
-          provider: 'gemini',
-          model: targetModel,
-          purpose: 'voice_tts',
-          promptChars,
-          completionTokens: 0,
-          isEstimated: true,
-          durationMs: latencyMs,
-          status: 'error',
-          errorStatusCode: 404,
-          errorCode: 'MODEL_NOT_FOUND',
-          errorMessage: this.lastError,
-          errorDetails: error.message || this.lastError,
-        });
         throw new ProviderError(
           this.lastError,
           'gemini',
@@ -388,20 +403,6 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
       if (error.status === 503 || errStr.includes('503') || errStr.includes('UNAVAILABLE')) {
         this.lastErrorCode = 'UNAVAILABLE';
         this.lastError = 'Gemini Voice is temporarily unavailable.';
-        UsageTracker.recordAICall({
-          provider: 'gemini',
-          model: targetModel,
-          purpose: 'voice_tts',
-          promptChars,
-          completionTokens: 0,
-          isEstimated: true,
-          durationMs: latencyMs,
-          status: 'error',
-          errorStatusCode: 503,
-          errorCode: 'UNAVAILABLE',
-          errorMessage: this.lastError,
-          errorDetails: error.message || this.lastError,
-        });
         throw new ProviderError(
           this.lastError,
           'gemini',
@@ -421,20 +422,6 @@ export class GeminiVoiceAIProvider implements IVoiceAIProvider {
         this.lastError = resolvedMessage;
       }
 
-      UsageTracker.recordAICall({
-        provider: 'gemini',
-        model: targetModel,
-        purpose: 'voice_tts',
-        promptChars,
-        completionTokens: 0,
-        isEstimated: true,
-        durationMs: latencyMs,
-        status: 'error',
-        errorStatusCode: statusNum,
-        errorCode: resolvedCode,
-        errorMessage: resolvedMessage,
-        errorDetails: error.message || resolvedMessage,
-      });
       throw new ProviderError(
         resolvedMessage,
         'gemini',

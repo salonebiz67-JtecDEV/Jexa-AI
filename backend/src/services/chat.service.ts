@@ -6,6 +6,7 @@ import { ToolRegistry } from '../tools/tool-registry';
 import { ToolExecutor } from '../tools/tool-executor';
 import { ErrorLogService } from './error-log.service';
 import { getInMemoryBrainProfile } from '../controllers/brain.controller';
+import { getServerUserPersonalization } from '../brain/user-profile';
 import { AIProviderRegistry } from '../../../ai/providers/registry';
 import { assembleConversationContext } from '../../../ai/brain/context-handler';
 import { cleanAndNormalizeResponseContent } from '../../../ai/brain/response-cleaner';
@@ -17,12 +18,10 @@ import {
   WebSearchResultItem,
 } from '../../../shared/types/chat';
 import {
-  DEFAULT_BACKUP_MODEL,
-  DEFAULT_CHAT_MODEL,
   ProviderError,
   TextProviderType,
-  isTtsModel,
   setErrorLogger,
+  validateModelForRole,
 } from '../../../shared/types/provider';
 import {
   TextGenerationMessage,
@@ -281,7 +280,14 @@ function isNonRecoverableProviderError(err: any): boolean {
   if (!err) return false;
   const code = String(err.code || '').toUpperCase();
   const status = Number(err.statusCode || err.status || 0);
-  if (code === 'MISSING_CREDENTIALS' || code === 'AUTHENTICATION_ERROR' || code === 'INVALID_MODEL_TYPE') {
+  if (
+    code === 'MISSING_CREDENTIALS' ||
+    code === 'AUTHENTICATION_ERROR' ||
+    code === 'INVALID_MODEL_TYPE' ||
+    code === 'MODEL_NOT_SELECTED' ||
+    code === 'RETIRED_MODEL' ||
+    code === 'INVALID_MODEL_ID'
+  ) {
     return true;
   }
   if (status === 401 || status === 403) {
@@ -324,26 +330,6 @@ export class ChatService {
       'search_code',
     ]);
 
-    // Validate model separation if explicitly supplied by client
-    if (payload.textModel && isTtsModel(payload.textModel)) {
-      throw new ProviderError(
-        `Voice/TTS model '${payload.textModel}' cannot be used for chat. Please choose a chat model in Settings.`,
-        'gemini',
-        'INVALID_MODEL_TYPE',
-        400,
-        payload.textModel
-      );
-    }
-    if (payload.backupModel && isTtsModel(payload.backupModel)) {
-      throw new ProviderError(
-        `Voice/TTS model '${payload.backupModel}' cannot be used as a backup chat model. Please choose a chat model in Settings.`,
-        'gemini',
-        'INVALID_MODEL_TYPE',
-        400,
-        payload.backupModel
-      );
-    }
-
     // 1. Initial activity status
     onStatusUpdate?.('Thinking...');
 
@@ -352,7 +338,7 @@ export class ChatService {
 
     // 2. Construct stateless user message metadata
     const userMessage: ChatMessage = {
-      id: crypto.randomUUID(),
+      id: payload.messageId?.trim() || crypto.randomUUID(),
       conversationId: convId,
       role: 'user',
       content: payload.message,
@@ -360,23 +346,57 @@ export class ChatService {
       status: 'complete',
     };
 
-    // 3. Resolve Gemini primary + backup models
+    // 3. Resolve owner-selected primary + optional backup models (NEVER invent defaults)
     const profile = getInMemoryBrainProfile();
     const registry = AIProviderRegistry.getInstance();
 
-    const candidatePrimary =
-      payload.textModel?.trim() ||
-      profile.selectedTextModel ||
-      registry.getActiveTextModel() ||
-      DEFAULT_CHAT_MODEL;
-    const activeTextModel = !isTtsModel(candidatePrimary) ? candidatePrimary : DEFAULT_CHAT_MODEL;
+    const candidatePrimary = (
+      payload.textModel !== undefined
+        ? payload.textModel
+        : profile.selectedTextModel || registry.getActiveTextModel() || ''
+    ).trim();
 
-    const candidateBackup =
-      payload.backupModel?.trim() ||
-      profile.selectedBackupModel ||
-      registry.getActiveBackupModel() ||
-      DEFAULT_BACKUP_MODEL;
-    const activeBackupModel = !isTtsModel(candidateBackup) ? candidateBackup : DEFAULT_BACKUP_MODEL;
+    const primaryCheck = validateModelForRole(candidatePrimary, 'chat');
+    if (!primaryCheck.valid) {
+      throw new ProviderError(
+        primaryCheck.error || 'No primary chat model is selected. Open Settings to choose a model.',
+        'gemini',
+        primaryCheck.code || 'MODEL_NOT_SELECTED',
+        400,
+        candidatePrimary
+      );
+    }
+    const activeTextModel = primaryCheck.cleaned;
+
+    const backupEnabled =
+      payload.backupEnabled !== undefined
+        ? Boolean(payload.backupEnabled)
+        : profile.backupEnabled !== undefined
+        ? Boolean(profile.backupEnabled)
+        : registry.getBackupEnabled();
+
+    let activeBackupModel = '';
+    if (backupEnabled) {
+      const candidateBackup = (
+        payload.backupModel !== undefined
+          ? payload.backupModel
+          : profile.selectedBackupModel || registry.getActiveBackupModel() || ''
+      ).trim();
+
+      if (candidateBackup) {
+        const backupCheck = validateModelForRole(candidateBackup, 'backup');
+        if (!backupCheck.valid) {
+          throw new ProviderError(
+            backupCheck.error || 'Selected backup model is incompatible with chat.',
+            'gemini',
+            backupCheck.code || 'INVALID_MODEL_TYPE',
+            400,
+            candidateBackup
+          );
+        }
+        activeBackupModel = backupCheck.cleaned;
+      }
+    }
 
     const primaryProviderType: TextProviderType =
       registry.isGatewayActive() || registry.isGatewayEnforced()
@@ -385,10 +405,13 @@ export class ChatService {
         ? payload.textProvider
         : registry.getDefaultTextType();
     const primaryProvider = registry.getTextProvider(primaryProviderType, activeTextModel);
-    const backupProvider = registry.getBackupTextProvider(activeBackupModel);
+    const backupProvider =
+      backupEnabled && activeBackupModel && activeBackupModel !== activeTextModel
+        ? registry.getBackupTextProvider(activeBackupModel)
+        : null;
 
-    // 4. Read last 8 messages supplied by the client for conversational context
-    const clientHistory = Array.isArray(payload.history) ? payload.history.slice(-8) : [];
+    // 4. Read full meaningful conversation history supplied by the client (rolling summary + older retrieval + recent turns)
+    const clientHistory = Array.isArray(payload.history) ? payload.history.slice(-40) : [];
     const recentDialogueSnippet = clientHistory
       .slice(-4)
       .map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 200)}`)
@@ -407,31 +430,52 @@ export class ChatService {
     };
     const toolDeclarations = await toolRegistry.getToolDeclarations(toolContext);
 
-    // 5. Assemble modular brain context with device-stored About Me, Behavior instructions, and exact enabled tools
-    const assembled = assembleConversationContext({
+    const isManualSearchToggle = payload.message.startsWith('[web search requested]');
+    const trimmedMsgLower = (payload.message || '').trim().toLowerCase();
+    const isTrivialStandaloneGreeting =
+      trimmedMsgLower.length <= 32 &&
+      /^(hi|hello|hey|yo|sup|howdy|jexa|hey\s+jexa|hi\s+jexa|yo\s+jexa|good\s+(?:morning|afternoon|evening)|thanks?|thank\s+you|ty|ok|okay|cool|nice|great|got\s+it|bye|goodbye)[!.?,\s]*$/i.test(
+        trimmedMsgLower
+      );
+    const shouldAttachToolsForTurn = !isManualSearchToggle && !isTrivialStandaloneGreeting && toolDeclarations.length > 0;
+
+    // 5. Assemble shared brain context using internal server-only user profile (ignore client profile overrides)
+    const serverPersonalization = getServerUserPersonalization();
+    const assembledNoTools = assembleConversationContext({
       personality: (payload.personaId as any) || profile.activePersonality,
-      aboutMe: payload.aboutMe,
-      behaviorInstructions: payload.behaviorInstructions,
+      aboutMe: serverPersonalization.userContext,
+      behaviorInstructions: serverPersonalization.behaviorInstructions,
       history: clientHistory,
       currentMessage: payload.message,
       userContext: payload.userContext,
       isVoiceMode: Boolean(payload.isVoiceMode),
-      availableTools: toolDeclarations.map((t) => ({ name: t.name, description: t.description })),
+      includeTools: false,
+      availableTools: [],
     });
 
-    let augmentedSystemPrompt = assembled.systemPrompt;
+    const assembled = shouldAttachToolsForTurn
+      ? assembleConversationContext({
+          personality: (payload.personaId as any) || profile.activePersonality,
+          aboutMe: serverPersonalization.userContext,
+          behaviorInstructions: serverPersonalization.behaviorInstructions,
+          history: clientHistory,
+          currentMessage: payload.message,
+          userContext: payload.userContext,
+          isVoiceMode: Boolean(payload.isVoiceMode),
+          includeTools: true,
+          availableTools: toolDeclarations.map((t) => ({ name: t.name, description: t.description })),
+        })
+      : assembledNoTools;
 
-    if (/\bedsa\b/i.test(payload.message) || /(sierra\s+leone|freetown|salone)/i.test(payload.message)) {
-      augmentedSystemPrompt += `\n\n[SIERRA LEONE NOTE]\nEDSA refers strictly to Electricity Distribution and Supply Authority of Sierra Leone. Prioritize official announcements. Never invent outage times.`;
-    }
+    const augmentedSystemPrompt = assembled.systemPrompt;
+    const noToolsSystemPrompt = assembledNoTools.systemPrompt;
 
     const systemTokens = Math.ceil(augmentedSystemPrompt.length / 4);
     const messagesTokens = Math.ceil(JSON.stringify(assembled.formattedMessages).length / 4);
     console.log(
-      `[ChatService] Approximate prompt token count: ${systemTokens + messagesTokens} tokens (system: ${systemTokens}, messages: ${messagesTokens})`
+      `[ChatService] Approx prompt tokens: ${systemTokens + messagesTokens} (system: ${systemTokens}, messages: ${messagesTokens}, toolsAttached: ${shouldAttachToolsForTurn})`
     );
 
-    const isManualSearchToggle = payload.message.startsWith('[web search requested]');
     const providerSupportsTools = Boolean(primaryProvider && primaryProvider.supportsTools !== false);
 
     let searchResults: WebSearchResultItem[] = [];
@@ -517,7 +561,7 @@ export class ChatService {
           : buildRoundMessages(activeMessages, currentTurnUserIndex);
         const cacheDirectRequest: TextGenerationRequest = {
           model: activeProvider.modelName,
-          systemPrompt: augmentedSystemPrompt,
+          systemPrompt: noToolsSystemPrompt,
           messages: roundMessages,
           temperature: 0.7,
           maxTokens: 4096,
@@ -554,17 +598,28 @@ export class ChatService {
               ? buildRoundMessages(activeMessages, currentTurnUserIndex)
               : activeMessages;
 
-          const genRequest: TextGenerationRequest = {
-            model: activeProvider.modelName,
-            systemPrompt: augmentedSystemPrompt,
-            messages: roundMessages,
-            temperature: 0.7,
-            maxTokens: 4096,
-            tools: toolDeclarations,
-            toolChoice: 'auto',
-            purpose: 'tool_round',
-            messageId: userMessage.id,
-          };
+          const genRequest: TextGenerationRequest = shouldAttachToolsForTurn
+            ? {
+                model: activeProvider.modelName,
+                systemPrompt: augmentedSystemPrompt,
+                messages: roundMessages,
+                temperature: 0.7,
+                maxTokens: 4096,
+                tools: toolDeclarations,
+                toolChoice: 'auto',
+                purpose: 'tool_round',
+                messageId: userMessage.id,
+              }
+            : {
+                model: activeProvider.modelName,
+                systemPrompt: noToolsSystemPrompt,
+                messages: roundMessages,
+                temperature: 0.7,
+                maxTokens: 4096,
+                toolChoice: 'none',
+                purpose: 'chat',
+                messageId: userMessage.id,
+              };
 
           let currentResponse: TextGenerationResponse | null = null;
           aiCallCount++;
@@ -579,15 +634,15 @@ export class ChatService {
               conversationId: convId,
             });
 
-            // Failover cascade: user backup model first, then healthy resilient fallbacks
+            // Failover ONLY when backupEnabled === true and owner explicitly configured a distinct backup model
             let recovered = false;
 
-            if (!isNonRecoverableProviderError(callErr) && canAttemptFailover()) {
+            if (backupEnabled && backupProvider && !isNonRecoverableProviderError(callErr) && canAttemptFailover()) {
               const triedModels = new Set<string>([activeProvider.modelName]);
-              const failoverCandidates = [
-                ...(backupProvider && !triedModels.has(backupProvider.modelName) ? [backupProvider] : []),
-                ...registry.getFallbackCandidateProviders(triedModels, primaryProviderType),
-              ].filter((p) => p && !triedModels.has(p.modelName) && p.isConfigured);
+              const failoverCandidates =
+                !triedModels.has(backupProvider.modelName) && backupProvider.isConfigured
+                  ? [backupProvider]
+                  : [];
 
               for (const candidateProvider of failoverCandidates) {
                 if (!canAttemptFailover() || triedModels.has(candidateProvider.modelName)) {
@@ -610,28 +665,37 @@ export class ChatService {
                     ? convertToPlainTextFailoverMessages(activeMessages, currentTurnUserIndex)
                     : buildRoundMessages(activeMessages, currentTurnUserIndex);
 
-                  const failoverRequest: TextGenerationRequest = hadPriorToolParts
-                    ? {
-                        model: candidateProvider.modelName,
-                        systemPrompt: augmentedSystemPrompt,
-                        messages: failoverMessages,
-                        temperature: 0.7,
-                        maxTokens: 4096,
-                        toolChoice: 'none',
-                        purpose: 'chat',
-                        messageId: userMessage.id,
-                      }
-                    : {
-                        model: candidateProvider.modelName,
-                        systemPrompt: augmentedSystemPrompt,
-                        messages: failoverMessages,
-                        temperature: 0.7,
-                        maxTokens: 4096,
-                        tools: toolDeclarations,
-                        toolChoice: 'auto',
-                        purpose: 'tool_round',
-                        messageId: userMessage.id,
-                      };
+                  const failoverRequest: TextGenerationRequest =
+                    hadPriorToolParts || !shouldAttachToolsForTurn
+                      ? {
+                          model: candidateProvider.modelName,
+                          systemPrompt: noToolsSystemPrompt,
+                          messages: failoverMessages,
+                          temperature: 0.7,
+                          maxTokens: 4096,
+                          toolChoice: 'none',
+                          purpose: 'chat',
+                          messageId: userMessage.id,
+                          attemptNumber: failoverAttempts + 1,
+                          isRetry: true,
+                          isFailover: true,
+                          failoverFromModel: activeProvider.modelName,
+                        }
+                      : {
+                          model: candidateProvider.modelName,
+                          systemPrompt: augmentedSystemPrompt,
+                          messages: failoverMessages,
+                          temperature: 0.7,
+                          maxTokens: 4096,
+                          tools: toolDeclarations,
+                          toolChoice: 'auto',
+                          purpose: 'tool_round',
+                          messageId: userMessage.id,
+                          attemptNumber: failoverAttempts + 1,
+                          isRetry: true,
+                          isFailover: true,
+                          failoverFromModel: activeProvider.modelName,
+                        };
 
                   currentResponse = await candidateProvider.generateResponse(failoverRequest);
                   recovered = Boolean(
@@ -902,92 +966,7 @@ ${pageData.text || ''}
               fallbackUsed,
             });
           } else {
-            // If model answered Round 1 without calling any tools, verify whether query clearly requires live web_search (e.g. "AI news today")
-            const webTool = toolDeclarations.some((t) => t.name === 'web_search')
-              ? toolRegistry.getTool('web_search')
-              : undefined;
-            if (round === 1 && executedToolsInTurn.length === 0 && webTool && !shouldStopAiCalls()) {
-              const draftText = currentResponse.content || '';
-              const falselyClaimsNoAccess =
-                /(?:don'?t|do not|cannot|can'?t|unable to|no)\s+(?:have\s+)?(?:access\s+to\s+)?(?:real[- ]?time|live|current|internet|web|today'?s|latest)\s*(?:news|information|data|browsing|search|updates)?/i.test(
-                  draftText
-                );
-              const heuristicDecision = await SearchDecisionService.evaluate(
-                payload.message,
-                payload.userContext,
-                undefined,
-                recentDialogueSnippet
-              );
-
-              if (heuristicDecision.shouldSearch || falselyClaimsNoAccess) {
-                const searchQueryToRun =
-                  heuristicDecision.query || SearchDecisionService.cleanQuery(payload.message) || payload.message.trim();
-                searchPerformed = true;
-                finalSearchQuery = searchQueryToRun;
-                searchDecisionCategory = heuristicDecision.category !== 'none' ? heuristicDecision.category : 'current_events';
-                searchDecisionReason = falselyClaimsNoAccess
-                  ? 'Safety fallback after model claimed lack of real-time access'
-                  : heuristicDecision.reason || 'Live query requires web search';
-
-                onStatusUpdate?.('Searching the web…', { query: finalSearchQuery });
-                let enforcedResult: any;
-                try {
-                  enforcedResult = await ToolExecutor.executeTool(
-                    webTool,
-                    { query: finalSearchQuery, maxResults: 5, searchDepth: 'basic', inspectPages: false },
-                    toolContext,
-                    { onStatusUpdate }
-                  );
-                } catch (err: any) {
-                  enforcedResult = { success: false, error: err?.message || 'Live web search failed.' };
-                }
-
-                executedToolsInTurn.push({
-                  name: 'web_search',
-                  args: { query: finalSearchQuery },
-                  result: enforcedResult,
-                });
-
-                let enforcedToolText: string;
-                if (!enforcedResult.success) {
-                  searchStatus = enforcedResult.error?.includes('TAVILY_API_KEY') ? 'missing_key' : 'failed';
-                  searchError = enforcedResult.error || 'Live web search failed.';
-                  enforcedToolText = `Notice: Live web search for "${finalSearchQuery}" failed (${searchError}). State this real reason truthfully to the user.`;
-                } else {
-                  const resList = enforcedResult.data?.results || [];
-                  if (resList.length === 0) {
-                    searchStatus = 'no_results';
-                    enforcedToolText = `Notice: Live web search for "${finalSearchQuery}" returned 0 results. Inform the user truthfully.`;
-                  } else {
-                    searchStatus = 'success';
-                    searchResults.push(...resList);
-                    onStatusUpdate?.('Reading sources...', {
-                      query: finalSearchQuery,
-                      sourcesCount: searchResults.length,
-                      sources: searchResults,
-                      searchStatus: 'success',
-                      searchTrigger: 'automatic',
-                    });
-                    enforcedToolText = resList
-                      .map((src: WebSearchResultItem, idx: number) =>
-                        `[Source ${idx + 1}] Title: ${src.title}\nURL: ${src.url}\nPublished: ${src.publishedDate || 'Recent'}\nSnippet: ${src.content}`
-                      )
-                      .join('\n\n')
-                      .slice(0, 4500);
-                  }
-                }
-
-                activeMessages.push({
-                  role: 'tool',
-                  name: 'web_search',
-                  content: enforcedToolText,
-                });
-
-                // Synthesize grounded answer using plain-text messages (no tools)
-                break;
-              }
-            }
-
+            // Rely on Gemini's native function calling and semantic understanding for tool decisions.
             providerResponse = currentResponse;
             break;
           }
@@ -1065,7 +1044,7 @@ Snippet: ${src.content}${extraInspect}`;
             })
             .join('\n\n');
 
-          const synthesisSystemPrompt = `${augmentedSystemPrompt}
+          const synthesisSystemPrompt = `${noToolsSystemPrompt}
 
 === LIVE WEB SEARCH RESULTS ===
 Search Query: "${finalSearchQuery}"
@@ -1117,7 +1096,7 @@ ${formattedSources}
           });
           const finalReq: TextGenerationRequest = {
             model: activeProvider.modelName,
-            systemPrompt: augmentedSystemPrompt,
+            systemPrompt: noToolsSystemPrompt,
             messages: hasRawToolCallParts(activeMessages, currentTurnUserIndex)
               ? convertToPlainTextFailoverMessages(activeMessages, currentTurnUserIndex)
               : buildRoundMessages(activeMessages, currentTurnUserIndex),
@@ -1136,7 +1115,7 @@ ${formattedSources}
         }
       }
 
-      // Retry across backup & resilient fallback chain if reply is empty/failed/truncated (unless already streamed chunks)
+      // Retry using ONLY the owner's selected backup model when backupEnabled === true
       const isReplyEmptyOrLength =
         !providerResponse ||
         !providerResponse.content ||
@@ -1144,16 +1123,18 @@ ${formattedSources}
         providerResponse.finishReason === 'length';
 
       if (
+        backupEnabled &&
+        backupProvider &&
         isReplyEmptyOrLength &&
         !alreadyStreamedInPath1 &&
         !isNonRecoverableProviderError(lastAiError) &&
         canAttemptFailover()
       ) {
         const triedModels = new Set<string>([activeProvider.modelName]);
-        const retryCandidates = [
-          ...(backupProvider && !triedModels.has(backupProvider.modelName) ? [backupProvider] : []),
-          ...registry.getFallbackCandidateProviders(triedModels, primaryProviderType),
-        ].filter((p) => p && !triedModels.has(p.modelName) && p.isConfigured);
+        const retryCandidates =
+          !triedModels.has(backupProvider.modelName) && backupProvider.isConfigured
+            ? [backupProvider]
+            : [];
 
         const retryMessages =
           executedToolsInTurn.length > 0 ||
@@ -1178,13 +1159,17 @@ ${formattedSources}
 
           const retryRequest: TextGenerationRequest = {
             model: candidate.modelName,
-            systemPrompt: augmentedSystemPrompt,
+            systemPrompt: noToolsSystemPrompt,
             messages: retryMessages,
             temperature: 0.7,
             maxTokens: 4096,
             toolChoice: 'none',
             purpose: 'chat',
             messageId: userMessage.id,
+            attemptNumber: failoverAttempts + 1,
+            isRetry: true,
+            isFailover: true,
+            failoverFromModel: activeProvider.modelName,
           };
 
           try {
@@ -1214,7 +1199,14 @@ ${formattedSources}
               content: fallbackAnswer,
               model: activeProvider.modelName,
               provider: activeProvider.providerType,
-              tokensUsed: { prompt: 0, completion: Math.ceil(fallbackAnswer.length / 4), total: Math.ceil(fallbackAnswer.length / 4) },
+              tokensUsed: {
+                prompt: 0,
+                completion: Math.ceil(fallbackAnswer.length / 4),
+                total: Math.ceil(fallbackAnswer.length / 4),
+                isEstimated: true,
+                usageStatus: 'ESTIMATED',
+                estimationMethod: 'chars_div_4',
+              },
               isMock: false,
               finishReason: 'stop',
             };
@@ -1291,6 +1283,7 @@ ${formattedSources}
             },
             {
               conversationId: convId,
+              messageId: userMessage.id,
               userContext: payload.userContext,
             },
             {
@@ -1333,6 +1326,7 @@ ${formattedSources}
                     },
                     {
                       conversationId: convId,
+                      messageId: userMessage.id,
                       userContext: payload.userContext,
                     },
                     {
@@ -1381,7 +1375,7 @@ ${formattedSources}
         onStatusUpdate?.('Processing information...');
       }
 
-      let fallbackSystemPrompt = augmentedSystemPrompt;
+      let fallbackSystemPrompt = noToolsSystemPrompt;
       if (searchPerformed && searchStatus === 'success' && searchResults.length > 0) {
         const formattedSources = searchResults
           .map((src, idx) => {
@@ -1457,12 +1451,18 @@ Web search for "${searchDecision.query}" encountered an error (${searchError || 
       } catch (primaryError: any) {
         lastAiError = primaryError;
 
-        if (!streamedAnyInPath2 && !isNonRecoverableProviderError(primaryError) && canAttemptFailover()) {
+        if (
+          backupEnabled &&
+          backupProvider &&
+          !streamedAnyInPath2 &&
+          !isNonRecoverableProviderError(primaryError) &&
+          canAttemptFailover()
+        ) {
           const triedModels = new Set<string>([primaryProvider.modelName]);
-          const path2Candidates = [
-            ...(backupProvider && !triedModels.has(backupProvider.modelName) ? [backupProvider] : []),
-            ...registry.getFallbackCandidateProviders(triedModels, primaryProviderType),
-          ].filter((p) => p && !triedModels.has(p.modelName) && p.isConfigured);
+          const path2Candidates =
+            !triedModels.has(backupProvider.modelName) && backupProvider.isConfigured
+              ? [backupProvider]
+              : [];
 
           for (const candidate of path2Candidates) {
             if (!canAttemptFailover() || triedModels.has(candidate.modelName) || streamedAnyInPath2) {
@@ -1481,6 +1481,10 @@ Web search for "${searchDecision.query}" encountered an error (${searchError || 
               const backupReq: TextGenerationRequest = {
                 ...genRequest,
                 model: candidate.modelName,
+                attemptNumber: failoverAttempts + 1,
+                isRetry: true,
+                isFailover: true,
+                failoverFromModel: primaryProvider.modelName,
               };
               if (onChunk && typeof candidate.streamResponse === 'function') {
                 providerResponse = await candidate.streamResponse(backupReq, (chunk) => {
@@ -1514,7 +1518,14 @@ Web search for "${searchDecision.query}" encountered an error (${searchError || 
                 provider: primaryProviderType,
                 isMock: false,
                 finishReason: 'stop',
-                tokensUsed: { prompt: 0, completion: Math.ceil(toolSummaryAnswer.length / 4), total: Math.ceil(toolSummaryAnswer.length / 4) },
+                tokensUsed: {
+                  prompt: 0,
+                  completion: Math.ceil(toolSummaryAnswer.length / 4),
+                  total: Math.ceil(toolSummaryAnswer.length / 4),
+                  isEstimated: true,
+                  usageStatus: 'ESTIMATED',
+                  estimationMethod: 'chars_div_4',
+                },
               };
               fallbackUsed = true;
             }
@@ -1541,7 +1552,14 @@ Web search for "${searchDecision.query}" encountered an error (${searchError || 
             provider: primaryProviderType,
             isMock: false,
             finishReason: 'stop',
-            tokensUsed: { prompt: 0, completion: Math.ceil(bestAvailableAnswer.length / 4), total: Math.ceil(bestAvailableAnswer.length / 4) },
+            tokensUsed: {
+              prompt: 0,
+              completion: Math.ceil(bestAvailableAnswer.length / 4),
+              total: Math.ceil(bestAvailableAnswer.length / 4),
+              isEstimated: true,
+              usageStatus: 'ESTIMATED',
+              estimationMethod: 'chars_div_4',
+            },
           };
         }
       }
@@ -1609,6 +1627,8 @@ Web search for "${searchDecision.query}" encountered an error (${searchError || 
         tokens: totalTokens,
         inputTokens,
         outputTokens,
+        tokensEstimated: providerResponse.tokensUsed?.isEstimated,
+        usageStatus: providerResponse.tokensUsed?.usageStatus,
         latencyMs,
         isDevelopmentMock: false,
         fallbackUsed,
@@ -1656,7 +1676,7 @@ Web search for "${searchDecision.query}" encountered an error (${searchError || 
     try {
       const registry = AIProviderRegistry.getInstance();
       const backgroundProvider = registry.getBackgroundTextProvider();
-      if (!backgroundProvider || !backgroundProvider.isConfigured) {
+      if (!backgroundProvider || !backgroundProvider.isConfigured || !backgroundProvider.modelName) {
         return fallbackTitle;
       }
 
@@ -1672,7 +1692,7 @@ Web search for "${searchDecision.query}" encountered an error (${searchError || 
         temperature: 0.2,
         maxTokens: 24,
         toolChoice: 'none',
-        purpose: 'search_decision',
+        purpose: 'title_generation',
       });
 
       const rawTitle = (res?.content || '')

@@ -6,11 +6,10 @@ import {
   ToolCallRequest,
 } from './text-provider.interface';
 import {
-  DEFAULT_CHAT_ALIAS,
   ProviderError,
   TextProviderType,
   formatCleanProviderError,
-  isTtsModel,
+  validateModelForRole,
 } from '../../shared/types/provider';
 import { resolveLiteLLMModelAlias } from './model-aliases';
 import { normalizeGatewayBaseUrl } from './config';
@@ -140,11 +139,13 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
   private readonly apiKey: string;
 
   constructor(customModel?: string) {
-    const rawAlias = resolveLiteLLMModelAlias(
-      customModel || LocalConfigManager.get('TEXT_AI_MODEL') || DEFAULT_CHAT_ALIAS,
-      DEFAULT_CHAT_ALIAS
-    );
-    this.modelName = rawAlias;
+    const candidate = (customModel !== undefined ? customModel : LocalConfigManager.get('TEXT_AI_MODEL') || '').trim();
+    if (!candidate) {
+      this.modelName = '';
+    } else {
+      const check = validateModelForRole(candidate, 'chat');
+      this.modelName = check.valid ? resolveLiteLLMModelAlias(check.cleaned, '') : '';
+    }
 
     const rawBaseUrl = (LocalConfigManager.get('LITELLM_BASE_URL') || '').trim().replace(/\/+$/, '');
     const normalizedBaseUrl = normalizeGatewayBaseUrl(rawBaseUrl);
@@ -158,7 +159,7 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
       this.baseUrl = normalizedBaseUrl;
       this.apiKey = rawApiKey;
       this.isConfigured = true;
-      console.log(`[LiteLLMTextAIProvider] Initialized gateway route with alias: ${this.modelName}`);
+      console.log(`[LiteLLMTextAIProvider] Initialized gateway route with alias: ${this.modelName || '(not selected)'}`);
     } else {
       this.baseUrl = '';
       this.apiKey = '';
@@ -173,18 +174,18 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
   }
 
   private resolveRequestModel(requestedModel?: string): string {
-    const trimmed = (requestedModel || '').trim();
-    if (!trimmed) return this.modelName;
-    if (isTtsModel(trimmed)) {
+    const candidate = (requestedModel !== undefined ? requestedModel : this.modelName || '').trim();
+    const check = validateModelForRole(candidate, 'chat');
+    if (!check.valid) {
       throw new ProviderError(
-        `Voice/TTS model '${trimmed}' cannot be used for chat. Please select a chat model in Settings.`,
+        check.error || 'No primary chat model is selected. Open Settings to choose a model.',
         'litellm',
-        'INVALID_MODEL_TYPE',
+        check.code || 'INVALID_MODEL_TYPE',
         400,
-        trimmed
+        candidate
       );
     }
-    return resolveLiteLLMModelAlias(trimmed, this.modelName);
+    return resolveLiteLLMModelAlias(check.cleaned, check.cleaned);
   }
 
   private buildHeaders(): Record<string, string> {
@@ -246,12 +247,14 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
         provider: 'litellm',
         model: targetModel,
         purpose: request.purpose || 'chat',
-        promptTokens: estimatePromptTokens(request),
-        completionTokens: 0,
-        isEstimated: true,
+        usageStatus: 'UNKNOWN',
         durationMs: 0,
         status: 'error',
         messageId: request.messageId,
+        attemptNumber: request.attemptNumber ?? 1,
+        isRetry: Boolean(request.isRetry),
+        isFailover: Boolean(request.isFailover),
+        failoverFromModel: request.failoverFromModel,
         errorStatusCode: 503,
         errorCode: 'MISSING_CREDENTIALS',
         errorMessage: missingErr.message,
@@ -302,10 +305,15 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
         : 'stop';
 
       const usage = json?.usage;
-      const promptTokens = usage?.prompt_tokens ?? estimatedPrompt;
-      const completionTokens = usage?.completion_tokens ?? Math.ceil((content.length || 20) / 4);
-      const totalTokens = usage?.total_tokens ?? promptTokens + completionTokens;
-      const isEstimated = !usage?.prompt_tokens;
+      const hasVerifiedUsage =
+        typeof usage?.prompt_tokens === 'number' && typeof usage?.completion_tokens === 'number';
+      const promptTokens = hasVerifiedUsage ? usage.prompt_tokens : estimatedPrompt;
+      const completionTokens = hasVerifiedUsage ? usage.completion_tokens : Math.ceil(content.length / 4);
+      const totalTokens =
+        hasVerifiedUsage && typeof usage?.total_tokens === 'number'
+          ? usage.total_tokens
+          : promptTokens + completionTokens;
+      const isEstimated = !hasVerifiedUsage;
 
       const resolvedModel = typeof json?.model === 'string' && json.model.trim() ? json.model.trim() : targetModel;
       const upstreamProvider = resolveUpstreamProviderLabel(resolvedModel, response.headers);
@@ -319,9 +327,15 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
         completionTokens,
         totalTokens,
         isEstimated,
+        usageStatus: isEstimated ? 'ESTIMATED' : 'VERIFIED',
+        estimationMethod: isEstimated ? 'chars_div_4' : undefined,
         durationMs: Date.now() - callStartTime,
         status: 'ok',
         messageId: request.messageId,
+        attemptNumber: request.attemptNumber ?? 1,
+        isRetry: Boolean(request.isRetry),
+        isFailover: Boolean(request.isFailover),
+        failoverFromModel: request.failoverFromModel,
       });
 
       return {
@@ -332,6 +346,9 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
           prompt: promptTokens,
           completion: completionTokens,
           total: totalTokens,
+          isEstimated,
+          usageStatus: isEstimated ? 'ESTIMATED' : 'VERIFIED',
+          estimationMethod: isEstimated ? 'chars_div_4' : undefined,
         },
         isMock: false,
         finishReason,
@@ -353,13 +370,14 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
           provider: 'litellm',
           model: targetModel,
           purpose: request.purpose || 'chat',
-          promptTokens: estimatedPrompt,
-          completionTokens: 0,
-          totalTokens: estimatedPrompt,
-          isEstimated: true,
+          usageStatus: 'UNKNOWN',
           durationMs: Date.now() - callStartTime,
           status: 'error',
           messageId: request.messageId,
+          attemptNumber: request.attemptNumber ?? 1,
+          isRetry: Boolean(request.isRetry),
+          isFailover: Boolean(request.isFailover),
+          failoverFromModel: request.failoverFromModel,
           errorStatusCode: 504,
           errorCode: 'PROVIDER_TIMEOUT',
           errorMessage: timeoutErr.message,
@@ -380,13 +398,14 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
         provider: 'litellm',
         model: targetModel,
         purpose: request.purpose || 'chat',
-        promptTokens: estimatedPrompt,
-        completionTokens: 0,
-        totalTokens: estimatedPrompt,
-        isEstimated: true,
+        usageStatus: 'UNKNOWN',
         durationMs: Date.now() - callStartTime,
         status: isRateLimited ? 'rate_limited' : 'error',
         messageId: request.messageId,
+        attemptNumber: request.attemptNumber ?? 1,
+        isRetry: Boolean(request.isRetry),
+        isFailover: Boolean(request.isFailover),
+        failoverFromModel: request.failoverFromModel,
         errorStatusCode: formatted.statusCode,
         errorCode: formatted.code,
         errorMessage: formatted.cleanMessage,
@@ -424,12 +443,14 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
         provider: 'litellm',
         model: targetModel,
         purpose: request.purpose || 'chat',
-        promptTokens: estimatePromptTokens(request),
-        completionTokens: 0,
-        isEstimated: true,
+        usageStatus: 'UNKNOWN',
         durationMs: 0,
         status: 'error',
         messageId: request.messageId,
+        attemptNumber: request.attemptNumber ?? 1,
+        isRetry: Boolean(request.isRetry),
+        isFailover: Boolean(request.isFailover),
+        failoverFromModel: request.failoverFromModel,
         errorStatusCode: 503,
         errorCode: 'MISSING_CREDENTIALS',
         errorMessage: missingErr.message,
@@ -534,10 +555,15 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
       onChunk('', true);
       this.lastError = undefined;
 
-      const promptTokens = usageMeta?.prompt_tokens ?? estimatedPrompt;
-      const completionTokens = usageMeta?.completion_tokens ?? Math.ceil(fullText.length / 4);
-      const totalTokens = usageMeta?.total_tokens ?? promptTokens + completionTokens;
-      const isEstimated = !usageMeta?.prompt_tokens;
+      const hasVerifiedUsage =
+        typeof usageMeta?.prompt_tokens === 'number' && typeof usageMeta?.completion_tokens === 'number';
+      const promptTokens = hasVerifiedUsage ? usageMeta.prompt_tokens : estimatedPrompt;
+      const completionTokens = hasVerifiedUsage ? usageMeta.completion_tokens : Math.ceil(fullText.length / 4);
+      const totalTokens =
+        hasVerifiedUsage && typeof usageMeta?.total_tokens === 'number'
+          ? usageMeta.total_tokens
+          : promptTokens + completionTokens;
+      const isEstimated = !hasVerifiedUsage;
       const upstreamProvider = resolveUpstreamProviderLabel(resolvedModel, response.headers);
 
       UsageTracker.recordAICall({
@@ -548,9 +574,15 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
         completionTokens,
         totalTokens,
         isEstimated,
+        usageStatus: isEstimated ? 'ESTIMATED' : 'VERIFIED',
+        estimationMethod: isEstimated ? 'chars_div_4' : undefined,
         durationMs: Date.now() - streamStartTime,
         status: 'ok',
         messageId: request.messageId,
+        attemptNumber: request.attemptNumber ?? 1,
+        isRetry: Boolean(request.isRetry),
+        isFailover: Boolean(request.isFailover),
+        failoverFromModel: request.failoverFromModel,
       });
 
       return {
@@ -561,6 +593,9 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
           prompt: promptTokens,
           completion: completionTokens,
           total: totalTokens,
+          isEstimated,
+          usageStatus: isEstimated ? 'ESTIMATED' : 'VERIFIED',
+          estimationMethod: isEstimated ? 'chars_div_4' : undefined,
         },
         isMock: false,
         finishReason: finishReasonRaw === 'length' ? 'length' : 'stop',
@@ -580,13 +615,14 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
           provider: 'litellm',
           model: targetModel,
           purpose: request.purpose || 'chat',
-          promptTokens: estimatedPrompt,
-          completionTokens: 0,
-          totalTokens: estimatedPrompt,
-          isEstimated: true,
+          usageStatus: 'UNKNOWN',
           durationMs: Date.now() - streamStartTime,
           status: 'error',
           messageId: request.messageId,
+          attemptNumber: request.attemptNumber ?? 1,
+          isRetry: Boolean(request.isRetry),
+          isFailover: Boolean(request.isFailover),
+          failoverFromModel: request.failoverFromModel,
           errorStatusCode: 504,
           errorCode: 'PROVIDER_TIMEOUT',
           errorMessage: timeoutErr.message,
@@ -607,13 +643,14 @@ export class LiteLLMTextAIProvider implements ITextAIProvider {
         provider: 'litellm',
         model: targetModel,
         purpose: request.purpose || 'chat',
-        promptTokens: estimatedPrompt,
-        completionTokens: 0,
-        totalTokens: estimatedPrompt,
-        isEstimated: true,
+        usageStatus: 'UNKNOWN',
         durationMs: Date.now() - streamStartTime,
         status: isRateLimited ? 'rate_limited' : 'error',
         messageId: request.messageId,
+        attemptNumber: request.attemptNumber ?? 1,
+        isRetry: Boolean(request.isRetry),
+        isFailover: Boolean(request.isFailover),
+        failoverFromModel: request.failoverFromModel,
         errorStatusCode: formatted.statusCode,
         errorCode: formatted.code,
         errorMessage: formatted.cleanMessage,

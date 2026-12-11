@@ -12,8 +12,11 @@ export interface BrainProfile {
   selectedTextProvider?: TextProviderType;
   selectedTextModel?: string;
   selectedBackupModel?: string;
+  backupEnabled?: boolean;
   selectedVoiceProvider?: VoiceProviderType;
   selectedVoiceModel?: string;
+  selectedLiveModel?: string;
+  modelSelectionUpdatedAt?: string | null;
   theme?: 'dark' | 'midnight' | 'obsidian' | 'light' | 'system';
   traits: string[];
   toneParameters: {

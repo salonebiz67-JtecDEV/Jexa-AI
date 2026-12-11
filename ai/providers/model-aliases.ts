@@ -7,6 +7,7 @@ import {
   DEFAULT_BACKGROUND_MODEL,
   GROQ_FAST_ALIAS,
   GROQ_VERSATILE_ALIAS,
+  isLiveModel,
   isTtsModel,
 } from '../../shared/types/provider';
 
@@ -69,14 +70,13 @@ const PROVIDER_MODEL_TO_ALIAS: Record<string, string> = {
 
 /**
  * Resolves a requested model name or alias into a LiteLLM model alias when routing
- * through the LiteLLM gateway. Keeps non-aliased valid Gemini chat models pass-through
- * compatible with litellm/config.yaml.
+ * through the LiteLLM gateway. Keeps unset ('') empty unless caller passes a fallback.
  */
-export function resolveLiteLLMModelAlias(requestedModel?: string, fallbackAlias = DEFAULT_CHAT_ALIAS): string {
+export function resolveLiteLLMModelAlias(requestedModel?: string, fallbackAlias = ''): string {
   const raw = (requestedModel || '').trim();
   if (!raw) return fallbackAlias;
-  if (isTtsModel(raw)) {
-    throw new Error(`TTS model '${raw}' cannot be used for chat.`);
+  if (isTtsModel(raw) || isLiveModel(raw)) {
+    throw new Error(`Model '${raw}' cannot be used for standard text chat.`);
   }
   if (MODEL_ALIAS_CATALOG[raw]) {
     return raw;
@@ -84,7 +84,6 @@ export function resolveLiteLLMModelAlias(requestedModel?: string, fallbackAlias 
   if (PROVIDER_MODEL_TO_ALIAS[raw]) {
     return PROVIDER_MODEL_TO_ALIAS[raw];
   }
-  // Strip optional "gemini/" prefix so LiteLLM matches configured model_name
   if (raw.startsWith('gemini/')) {
     const stripped = raw.slice('gemini/'.length);
     return PROVIDER_MODEL_TO_ALIAS[stripped] || stripped;
@@ -94,12 +93,12 @@ export function resolveLiteLLMModelAlias(requestedModel?: string, fallbackAlias 
 
 /**
  * Resolves a logical model alias back to the concrete Gemini model name
- * when direct Gemini SDK mode (fallback when LiteLLM is not configured) is used.
+ * when direct Gemini SDK mode is used. Preserves empty string when unset.
  */
-export function resolveDirectGeminiModel(requestedModel?: string, fallbackModel = DEFAULT_CHAT_MODEL): string {
+export function resolveDirectGeminiModel(requestedModel?: string, fallbackModel = ''): string {
   const raw = (requestedModel || '').trim();
   if (!raw) return fallbackModel;
-  if (isTtsModel(raw)) {
+  if (isTtsModel(raw) || isLiveModel(raw)) {
     return fallbackModel;
   }
   const entry = MODEL_ALIAS_CATALOG[raw];
@@ -107,7 +106,6 @@ export function resolveDirectGeminiModel(requestedModel?: string, fallbackModel 
     if (entry.provider === 'gemini') {
       return entry.targetModel;
     }
-    // Groq alias cannot run directly on Gemini SDK; map to lightweight Gemini model
     return DEFAULT_BACKGROUND_MODEL;
   }
   return raw;
