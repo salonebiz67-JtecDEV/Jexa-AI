@@ -8,8 +8,10 @@ import {
   PredefinedVariableKey,
   VariableStatusRecord,
   VariableVerificationStatus,
+  getPredefinedVariableDef,
   isPredefinedVariableKey,
 } from '../config/predefinedVariables';
+import { SourceBackendService, normalizeSourceServerUrl } from './sourceBackend.service';
 
 const KEY_PREFIX = 'jexa_env_var_';
 const STATUS_DB_KEY = 'jexa_predefined_var_status_v1';
@@ -38,6 +40,7 @@ let initialized = false;
 let initPromise: Promise<void> | null = null;
 let storageMode: VariablesStorageMode = isNative() ? 'android_keystore' : 'web_local_storage';
 let sourceRegistered = false;
+let backendSubscribed = false;
 
 function notifyListeners(): void {
   listeners.forEach((fn) => {
@@ -85,6 +88,31 @@ async function persistStatusMap(): Promise<void> {
   }
 }
 
+function ensureBackendStatusSync(): void {
+  if (backendSubscribed) return;
+  backendSubscribed = true;
+  SourceBackendService.subscribe((status) => {
+    const currentUrl = (variablesMap.get('JEXA_SOURCE_SERVER_URL') || '').trim();
+    if (!currentUrl) {
+      statusMap.set('JEXA_SOURCE_SERVER_URL', { status: 'not_configured' });
+      void persistStatusMap();
+      notifyListeners();
+      return;
+    }
+    if (status.state === 'connected' || status.state === 'unavailable' || status.state === 'error') {
+      statusMap.set('JEXA_SOURCE_SERVER_URL', {
+        status: status.state,
+        lastTestedAt: status.lastCheckedAt || Date.now(),
+        lastError: status.lastError,
+      });
+      void persistStatusMap();
+      notifyListeners();
+    }
+  });
+}
+
+ensureBackendStatusSync();
+
 export function getVariablesStorageMode(): VariablesStorageMode {
   return storageMode;
 }
@@ -95,6 +123,7 @@ export async function initVariablesStorage(): Promise<void> {
 
   initPromise = (async () => {
     ensureConfigSourceRegistered();
+    ensureBackendStatusSync();
     try {
       await SecureStorage.setKeyPrefix(KEY_PREFIX);
       const keys = await SecureStorage.keys();
@@ -127,7 +156,7 @@ export async function initVariablesStorage(): Promise<void> {
       // Ignore status read errors
     }
 
-    // Reconcile status with actual presence of secret values
+    // Reconcile status with actual presence of values
     for (const def of PREDEFINED_VARIABLES) {
       const hasVal = Boolean(variablesMap.get(def.key)?.trim());
       if (!hasVal) {
@@ -191,11 +220,24 @@ export async function savePredefinedVariableValue(
 ): Promise<void> {
   await initVariablesStorage();
   if (!isPredefinedVariableKey(key)) {
-    throw new Error(`Unsupported API key variable: ${key}`);
+    throw new Error(`Unsupported variable: ${key}`);
   }
-  const cleanValue = typeof rawValue === 'string' ? rawValue.trim() : '';
+  const def = getPredefinedVariableDef(key);
+  let cleanValue = typeof rawValue === 'string' ? rawValue.trim() : '';
   if (!cleanValue) {
-    throw new Error('Paste a non-empty API key value before saving.');
+    throw new Error(
+      def.kind === 'url'
+        ? 'Paste a valid server URL before saving.'
+        : 'Paste a non-empty API key value before saving.'
+    );
+  }
+
+  if (def.kind === 'url') {
+    const check = normalizeSourceServerUrl(cleanValue);
+    if (!check.valid) {
+      throw new Error(check.error);
+    }
+    cleanValue = check.url;
   }
 
   variablesMap.set(key, cleanValue);
@@ -206,6 +248,11 @@ export async function savePredefinedVariableValue(
     await SecureStorage.setItem(key, cleanValue);
   } catch {
     storageMode = 'memory_fallback';
+  }
+
+  if (key === 'JEXA_SOURCE_SERVER_URL') {
+    SourceBackendService.invalidateCache();
+    statusMap.set(key, { status: 'saved' });
   }
 
   await persistStatusMap();
@@ -227,13 +274,17 @@ export async function deletePredefinedVariableValue(key: PredefinedVariableKey):
     // Ignore storage removal errors
   }
 
+  if (key === 'JEXA_SOURCE_SERVER_URL') {
+    SourceBackendService.invalidateCache();
+  }
+
   await persistStatusMap();
   notifyListeners();
 }
 
 export async function testPredefinedVariable(key: PredefinedVariableKey): Promise<{
   valid: boolean;
-  status: 'verified' | 'invalid' | 'not_configured';
+  status: VariableVerificationStatus;
   message: string;
 }> {
   await initVariablesStorage();
@@ -251,6 +302,37 @@ export async function testPredefinedVariable(key: PredefinedVariableKey): Promis
 
   testingSet.add(key);
   notifyListeners();
+
+  if (key === 'JEXA_SOURCE_SERVER_URL') {
+    try {
+      const health = await SourceBackendService.checkHealth(true);
+      const mappedStatus: Exclude<VariableVerificationStatus, 'testing'> =
+        health.state === 'connected'
+          ? 'connected'
+          : health.state === 'unavailable'
+          ? 'unavailable'
+          : 'error';
+      const msg =
+        health.state === 'connected'
+          ? `Connected to ${health.repository || 'repository'} (${health.branch || 'main'}) in ${health.latencyMs ?? 0}ms.`
+          : health.lastError || 'Jexa Source Server is unavailable.';
+
+      statusMap.set(key, {
+        status: mappedStatus,
+        lastTestedAt: Date.now(),
+        lastError: health.state === 'connected' ? undefined : msg,
+      });
+      return {
+        valid: health.state === 'connected',
+        status: mappedStatus,
+        message: msg,
+      };
+    } finally {
+      testingSet.delete(key);
+      await persistStatusMap();
+      notifyListeners();
+    }
+  }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);

@@ -849,6 +849,8 @@ function getToolStatusLabel(toolName: string): AIActivityStatus {
   if (toolName === 'open_link') return 'Opening page…';
   if (toolName === 'system_check') return 'Checking servers…';
   if (toolName === 'recent_errors') return 'Reading error logs…';
+  if (toolName === 'list_source_files' || toolName === 'read_source_file') return 'Reading source code…';
+  if (toolName === 'search_code') return 'Searching code…';
   return 'Selecting tool...';
 }
 

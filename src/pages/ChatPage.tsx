@@ -16,7 +16,11 @@ import { ArtifactWorkspace, ArtifactData } from '../components/panels/ArtifactWo
 import { LiveVoiceModal } from '../components/voice/LiveVoiceModal';
 import { SearchDialog } from '../components/dialogs/SearchDialog';
 import { ShareDialog } from '../components/dialogs/ShareDialog';
-import { SettingsDialog } from '../components/dialogs/SettingsDialog';
+import {
+  SettingsDialog,
+  SettingsSectionId,
+  normalizeSettingsSection,
+} from '../components/dialogs/SettingsDialog';
 import { PWAInstallBanner } from '../components/common/PWAInstallBanner';
 import { OfflineIndicator } from '../components/common/OfflineIndicator';
 import { ToastContainer } from '../components/common/ToastContainer';
@@ -73,21 +77,121 @@ export const ChatPage: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(() => {
     return typeof window !== 'undefined' && window.location.pathname.toLowerCase().endsWith('/settings');
   });
-  const [settingsInitialSection, setSettingsInitialSection] = useState<
-    'ai-models' | 'voice-speech' | 'variables' | 'developer-tools' | 'memory' | 'general'
-  >('ai-models');
+  const [settingsInitialSection, setSettingsInitialSection] =
+    useState<SettingsSectionId>('ai-models');
+  const [settingsMobileDetail, setSettingsMobileDetail] = useState<boolean>(false);
+  const settingsHistoryDepthRef = useRef<number>(0);
+
+  const openSettings = useCallback(
+    (section: SettingsSectionId = 'ai-models', openDetail = false) => {
+      const normalized = normalizeSettingsSection(section);
+      setSettingsInitialSection(normalized);
+      setSettingsMobileDetail(openDetail);
+
+      if (!isNative() && typeof window !== 'undefined') {
+        const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
+        const settingsPath = `${base}/settings`;
+        const alreadyOpen = Boolean(window.history.state?.settings);
+        const nextDepth = alreadyOpen ? Math.max(1, settingsHistoryDepthRef.current) : 1;
+        settingsHistoryDepthRef.current = nextDepth;
+
+        if (!alreadyOpen) {
+          window.history.pushState(
+            {
+              tab: activeTab,
+              settings: true,
+              settingsSection: normalized,
+              settingsDetail: openDetail,
+              settingsDepth: nextDepth,
+            },
+            '',
+            settingsPath
+          );
+        } else {
+          window.history.replaceState(
+            {
+              tab: activeTab,
+              settings: true,
+              settingsSection: normalized,
+              settingsDetail: openDetail,
+              settingsDepth: nextDepth,
+            },
+            '',
+            settingsPath
+          );
+        }
+      }
+
+      setSettingsOpen(true);
+    },
+    [activeTab]
+  );
+
+  const closeSettings = useCallback(() => {
+    if (!isNative() && typeof window !== 'undefined' && settingsHistoryDepthRef.current > 0) {
+      const depth = settingsHistoryDepthRef.current;
+      settingsHistoryDepthRef.current = 0;
+      window.history.go(-depth);
+      return;
+    }
+    if (!isNative() && typeof window !== 'undefined' && window.location.pathname.toLowerCase().endsWith('/settings')) {
+      const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
+      const targetPath = activeTab === 'chat' ? (base || '/') : `${base}/${activeTab}`;
+      window.history.replaceState({ tab: activeTab }, '', targetPath);
+    }
+    settingsHistoryDepthRef.current = 0;
+    setSettingsMobileDetail(false);
+    setSettingsOpen(false);
+  }, [activeTab]);
+
+  const handleSettingsMobileDetailChange = useCallback(
+    (showDetail: boolean, section?: SettingsSectionId) => {
+      const nextSection = normalizeSettingsSection(section || settingsInitialSection);
+      setSettingsInitialSection(nextSection);
+
+      if (!isNative() && typeof window !== 'undefined') {
+        const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
+        const settingsPath = `${base}/settings`;
+
+        if (showDetail && !settingsMobileDetail) {
+          const nextDepth = settingsHistoryDepthRef.current + 1;
+          settingsHistoryDepthRef.current = nextDepth;
+          window.history.pushState(
+            {
+              tab: activeTab,
+              settings: true,
+              settingsSection: nextSection,
+              settingsDetail: true,
+              settingsDepth: nextDepth,
+            },
+            '',
+            settingsPath
+          );
+          setSettingsMobileDetail(true);
+          return;
+        }
+
+        if (!showDetail && settingsMobileDetail && settingsHistoryDepthRef.current > 1) {
+          settingsHistoryDepthRef.current -= 1;
+          window.history.back();
+          return;
+        }
+      }
+
+      setSettingsMobileDetail(showDetail);
+    },
+    [activeTab, settingsInitialSection, settingsMobileDetail]
+  );
 
   useEffect(() => {
     const handleOpenSettings = (ev: Event) => {
       const detail = (ev as CustomEvent)?.detail;
-      if (detail?.section) {
-        setSettingsInitialSection(detail.section);
-      }
-      setSettingsOpen(true);
+      const targetSection = normalizeSettingsSection(detail?.section);
+      openSettings(targetSection, Boolean(detail?.section));
     };
     window.addEventListener('jexa:open-settings', handleOpenSettings);
     return () => window.removeEventListener('jexa:open-settings', handleOpenSettings);
-  }, []);
+  }, [openSettings]);
 
   // Voice engine error & fallback notification banner
   const [voiceNotification, setVoiceNotification] = useState<{
@@ -153,10 +257,28 @@ export const ChatPage: React.FC = () => {
   // Browser Popstate Navigation support
   useEffect(() => {
     const handlePopState = (e: PopStateEvent) => {
+      const isSettingsState =
+        Boolean(e.state?.settings) ||
+        window.location.pathname.toLowerCase().endsWith('/settings');
+
+      if (isSettingsState) {
+        if (e.state?.settingsSection) {
+          setSettingsInitialSection(normalizeSettingsSection(e.state.settingsSection));
+        }
+        setSettingsMobileDetail(Boolean(e.state?.settingsDetail));
+        settingsHistoryDepthRef.current =
+          typeof e.state?.settingsDepth === 'number' ? e.state.settingsDepth : 0;
+        setSettingsOpen(true);
+      } else {
+        settingsHistoryDepthRef.current = 0;
+        setSettingsMobileDetail(false);
+        setSettingsOpen(false);
+      }
+
       if (e.state?.tab) {
         setActiveTab(e.state.tab);
         setCurrentArtifact(null);
-      } else {
+      } else if (!isSettingsState) {
         const path = window.location.pathname.toLowerCase();
         if (path.endsWith('/projects')) setActiveTab('projects');
         else if (path.endsWith('/images')) setActiveTab('images');
@@ -487,6 +609,7 @@ export const ChatPage: React.FC = () => {
         return;
       }
       if (st.settingsOpen) {
+        setSettingsMobileDetail(false);
         setSettingsOpen(false);
         return;
       }
@@ -636,8 +759,7 @@ export const ChatPage: React.FC = () => {
           ttsCheck.error || 'Choose a Voice TTS model in Settings > Voice & Speech first.',
           'error'
         );
-        setSettingsInitialSection('voice-speech');
-        setSettingsOpen(true);
+        openSettings('voice-speech', true);
         return;
       }
       const activeVoiceModel = ttsCheck.cleaned;
@@ -784,7 +906,7 @@ export const ChatPage: React.FC = () => {
 
   const handleClearHistory = async () => {
     await clearAllConversations();
-    setSettingsOpen(false);
+    closeSettings();
     showToast('Chat history cleared', 'info');
   };
 
@@ -834,7 +956,7 @@ export const ChatPage: React.FC = () => {
         onRenameConversation={(id, newTitle) => handleRenameConversation(newTitle, id)}
         onShareConversation={() => setShareOpen(true)}
         onOpenSearch={() => setSearchOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => openSettings('ai-models', false)}
       />
 
       {/* Main Viewport Container */}
@@ -1012,20 +1134,19 @@ export const ChatPage: React.FC = () => {
         messages={messages}
       />
 
-      {/* Clean Consumer Settings Dialog with Back Button */}
+      {/* Clean Consumer Settings Dialog */}
       <SettingsDialog
         isOpen={settingsOpen}
         initialSection={settingsInitialSection}
-        onClose={() => setSettingsOpen(false)}
+        mobileDetailOpen={settingsMobileDetail}
+        onMobileDetailChange={handleSettingsMobileDetailChange}
+        onClose={closeSettings}
         onClearHistory={handleClearHistory}
-        liveDebugStats={liveVoice.debugStats}
         onOpenTools={() => {
+          settingsHistoryDepthRef.current = 0;
+          setSettingsMobileDetail(false);
           setSettingsOpen(false);
-          setActiveTab('tools');
-        }}
-        onOpenVariables={() => {
-          setSettingsOpen(false);
-          setActiveTab('variables');
+          navigateToTab('tools');
         }}
       />
 

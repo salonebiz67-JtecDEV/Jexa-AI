@@ -16,6 +16,8 @@ import {
   Lock,
   FlaskConical,
   Info,
+  Server,
+  WifiOff,
 } from 'lucide-react';
 import {
   PredefinedVariableEntry,
@@ -57,6 +59,21 @@ const STATUS_BADGE_MAP = {
   },
   invalid: {
     label: 'Invalid',
+    className: 'bg-rose-500/10 border-rose-500/30 text-rose-300',
+    dotClass: 'bg-rose-400',
+  },
+  connected: {
+    label: 'Connected',
+    className: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300',
+    dotClass: 'bg-emerald-400',
+  },
+  unavailable: {
+    label: 'Unavailable',
+    className: 'bg-amber-500/10 border-amber-500/30 text-amber-300',
+    dotClass: 'bg-amber-400',
+  },
+  error: {
+    label: 'Error',
     className: 'bg-rose-500/10 border-rose-500/30 text-rose-300',
     dotClass: 'bg-rose-400',
   },
@@ -144,7 +161,11 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
     setFormError(null);
 
     if (!draftValue || draftValue.trim().length === 0) {
-      setFormError('Paste a valid API key value.');
+      setFormError(
+        editingEntry.kind === 'url'
+          ? 'Paste a valid http:// or https:// server URL.'
+          : 'Paste a valid API key value.'
+      );
       return;
     }
 
@@ -157,7 +178,7 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
       setShowDraftValue(false);
       showToast(`${savedLabel} saved locally`, 'success');
     } catch (err: any) {
-      setFormError(err?.message || 'Unable to save key.');
+      setFormError(err?.message || 'Unable to save value.');
     } finally {
       setSaving(false);
     }
@@ -173,10 +194,13 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
         next.delete(deleteTarget.key);
         return next;
       });
-      showToast(`${deleteTarget.friendlyName} removed`, 'info');
+      showToast(
+        `${deleteTarget.friendlyName} ${deleteTarget.kind === 'url' ? 'cleared' : 'removed'}`,
+        'info'
+      );
       setDeleteTarget(null);
     } catch {
-      showToast('Could not remove key.', 'error');
+      showToast('Could not remove configuration.', 'error');
     } finally {
       setDeleting(false);
     }
@@ -260,9 +284,15 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
           ) : (
             <div className="space-y-3">
               {entries.map((item) => {
-                const isRevealed = revealedKeys.has(item.key);
+                const isUrl = item.kind === 'url';
+                const isRevealed = isUrl || revealedKeys.has(item.key);
                 const isTesting = item.status === 'testing';
                 const badge = STATUS_BADGE_MAP[item.status] || STATUS_BADGE_MAP.not_configured;
+                const showFailureNotice =
+                  (item.status === 'invalid' ||
+                    item.status === 'unavailable' ||
+                    item.status === 'error') &&
+                  Boolean(item.lastError);
 
                 return (
                   <div
@@ -273,7 +303,11 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                     <div className="flex items-start justify-between gap-3 flex-wrap">
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <KeyRound className="w-4 h-4 text-emerald-400 shrink-0" />
+                          {isUrl ? (
+                            <Server className="w-4 h-4 text-cyan-400 shrink-0" />
+                          ) : (
+                            <KeyRound className="w-4 h-4 text-emerald-400 shrink-0" />
+                          )}
                           <h2 className="text-sm font-semibold text-white">
                             {item.friendlyName}
                           </h2>
@@ -298,9 +332,11 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                       >
                         {isTesting ? (
                           <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : item.status === 'verified' ? (
+                        ) : item.status === 'verified' || item.status === 'connected' ? (
                           <CheckCircle2 className="w-3 h-3" />
-                        ) : item.status === 'invalid' ? (
+                        ) : item.status === 'unavailable' ? (
+                          <WifiOff className="w-3 h-3" />
+                        ) : item.status === 'invalid' || item.status === 'error' ? (
                           <XCircle className="w-3 h-3" />
                         ) : (
                           <span className={`w-1.5 h-1.5 rounded-full ${badge.dotClass}`} />
@@ -317,7 +353,11 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                     {item.configured ? (
                       <div className="p-2.5 rounded-lg bg-black/40 border border-white/[0.07] space-y-1">
                         {isRevealed ? (
-                          <div className="font-mono text-xs text-emerald-300 break-all select-all">
+                          <div
+                            className={`font-mono text-xs break-all select-all ${
+                              isUrl ? 'text-cyan-300' : 'text-emerald-300'
+                            }`}
+                          >
                             {item.value}
                           </div>
                         ) : (
@@ -331,14 +371,25 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                       </div>
                     ) : (
                       <div className="px-3 py-2 rounded-lg bg-black/25 border border-dashed border-white/[0.08] text-[11px] text-slate-500">
-                        No key saved on this device yet. {item.docsHint}
+                        {isUrl ? 'No server URL saved on this device yet. ' : 'No key saved on this device yet. '}
+                        {item.docsHint}
                       </div>
                     )}
 
-                    {/* Last Test Error (if invalid) */}
-                    {item.status === 'invalid' && item.lastError && (
-                      <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-300 flex items-start gap-2">
-                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                    {/* Last Test Error / Unavailable Notice */}
+                    {showFailureNotice && (
+                      <div
+                        className={`p-2.5 rounded-lg border text-[11px] flex items-start gap-2 ${
+                          item.status === 'unavailable'
+                            ? 'bg-amber-500/10 border-amber-500/25 text-amber-300'
+                            : 'bg-rose-500/10 border-rose-500/25 text-rose-300'
+                        }`}
+                      >
+                        <AlertTriangle
+                          className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                            item.status === 'unavailable' ? 'text-amber-400' : 'text-rose-400'
+                          }`}
+                        />
                         <span>{item.lastError}</span>
                       </div>
                     )}
@@ -353,11 +404,13 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                             })}`
                           : item.configured
                           ? 'Saved locally'
+                          : isUrl
+                          ? 'Click Edit to paste backend URL'
                           : 'Click Edit to paste key'}
                       </div>
 
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        {item.configured && (
+                        {item.configured && !isUrl && (
                           <button
                             type="button"
                             onClick={() => toggleRevealKey(item.key)}
@@ -394,7 +447,13 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                             ) : (
                               <FlaskConical className="w-3.5 h-3.5" />
                             )}
-                            <span>{isTesting ? 'Testing…' : 'Test'}</span>
+                            <span>
+                              {isTesting
+                                ? 'Testing…'
+                                : isUrl
+                                ? 'Test Connection'
+                                : 'Test'}
+                            </span>
                           </button>
                         )}
 
@@ -411,12 +470,12 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                           <button
                             type="button"
                             onClick={() => setDeleteTarget(item)}
-                            aria-label={`Delete ${item.friendlyName}`}
-                            title="Delete key"
+                            aria-label={isUrl ? `Clear ${item.friendlyName}` : `Delete ${item.friendlyName}`}
+                            title={isUrl ? 'Clear URL' : 'Delete key'}
                             className="min-h-[38px] px-2.5 rounded-lg bg-white/[0.03] hover:bg-rose-500/15 border border-white/[0.08] hover:border-rose-500/30 text-[11px] font-medium text-slate-400 hover:text-rose-300 flex items-center gap-1 transition-colors cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
-                            <span className="hidden sm:inline">Delete</span>
+                            <span className="hidden sm:inline">{isUrl ? 'Clear' : 'Delete'}</span>
                           </button>
                         )}
                       </div>
@@ -473,18 +532,32 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <label htmlFor="jexa-var-value" className="block text-[11px] font-medium text-slate-300">
-                    API Key Value
+                    {editingEntry.kind === 'url' ? 'Backend Base URL' : 'API Key Value'}
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => setShowDraftValue((v) => !v)}
-                    className="text-[11px] text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer py-1 px-1.5"
-                  >
-                    {showDraftValue ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                    <span>{showDraftValue ? 'Hide' : 'Reveal'}</span>
-                  </button>
+                  {editingEntry.kind !== 'url' && (
+                    <button
+                      type="button"
+                      onClick={() => setShowDraftValue((v) => !v)}
+                      className="text-[11px] text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer py-1 px-1.5"
+                    >
+                      {showDraftValue ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      <span>{showDraftValue ? 'Hide' : 'Reveal'}</span>
+                    </button>
+                  )}
                 </div>
-                {showDraftValue ? (
+                {editingEntry.kind === 'url' ? (
+                  <input
+                    id="jexa-var-value"
+                    type="url"
+                    autoComplete="url"
+                    spellCheck={false}
+                    autoFocus
+                    value={draftValue}
+                    onChange={(e) => setDraftValue(e.target.value)}
+                    placeholder={editingEntry.placeholder}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-black/50 border border-white/[0.1] text-xs font-mono text-white placeholder-slate-600 focus:outline-none focus:border-cyan-500"
+                  />
+                ) : showDraftValue ? (
                   <textarea
                     id="jexa-var-value"
                     rows={3}
@@ -543,7 +616,7 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
         </div>
       )}
 
-      {/* Delete Confirmation Modal */}
+      {/* Delete / Clear Confirmation Modal */}
       {deleteTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm pt-safe pb-safe pl-safe pr-safe"
@@ -558,9 +631,15 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                 <AlertTriangle className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-sm font-semibold text-white">Delete {deleteTarget.friendlyName}?</h3>
+                <h3 className="text-sm font-semibold text-white">
+                  {deleteTarget.kind === 'url'
+                    ? `Clear ${deleteTarget.friendlyName}?`
+                    : `Delete ${deleteTarget.friendlyName}?`}
+                </h3>
                 <p className="text-[11px] text-slate-400">
-                  Removes this key from device storage. You can re-add it anytime.
+                  {deleteTarget.kind === 'url'
+                    ? 'Removes this backend URL from device storage. Core Gemini AI chat continues working normally.'
+                    : 'Removes this key from device storage. You can re-add it anytime.'}
                 </p>
               </div>
             </div>
@@ -583,7 +662,11 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                 onClick={handleConfirmDelete}
                 className="min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
               >
-                {deleting ? 'Deleting…' : 'Delete Key'}
+                {deleting
+                  ? 'Removing…'
+                  : deleteTarget.kind === 'url'
+                  ? 'Clear URL'
+                  : 'Delete Key'}
               </button>
             </div>
           </div>

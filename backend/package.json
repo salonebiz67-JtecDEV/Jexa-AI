@@ -1,0 +1,22 @@
+{
+  "name": "jexa-source-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Independent read-only repository code-intelligence utility backend for JEXA AI.",
+  "main": "dist/server.js",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/server.js",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.8.0"
+  }
+}

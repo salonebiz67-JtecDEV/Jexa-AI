@@ -940,7 +940,7 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
         <div className="flex items-center gap-2.5 text-[11px] font-mono text-slate-400 tabular-nums flex-wrap">
           <span className="inline-flex items-center gap-1.5 text-emerald-300">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            <span>Serverless On-Device</span>
+            <span>Hybrid On-Device</span>
           </span>
           {summary && (
             <span className="text-slate-500">

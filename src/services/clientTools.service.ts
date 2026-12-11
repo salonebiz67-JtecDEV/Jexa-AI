@@ -5,6 +5,7 @@ import { validateModelForRole } from '../../shared/types/provider';
 import { localChatDb } from './localChatDb';
 import { LocalErrorLog } from './localErrorLog';
 import { LocalUsageTracker } from './localUsageTracker';
+import { SourceBackendService, normalizeSourceServerUrl } from './sourceBackend.service';
 import { getVariablesStorageMode, initVariablesStorage } from './variablesStorage';
 
 export interface ClientToolStatusItem {
@@ -472,6 +473,32 @@ export async function runTavilyExtractDirect(url: string): Promise<{
   }
 }
 
+async function getSourceBackendAvailability(
+  forceCheck = false
+): Promise<{ available: boolean; reason?: string }> {
+  const rawUrl = (LocalConfigManager.get('JEXA_SOURCE_SERVER_URL') || '').trim();
+  if (!rawUrl) {
+    return {
+      available: false,
+      reason: 'Configure Jexa Source Server URL in Variables to enable source-code tools.',
+    };
+  }
+  const norm = normalizeSourceServerUrl(rawUrl);
+  if (!norm.valid) {
+    return { available: false, reason: norm.error };
+  }
+  const health = await SourceBackendService.checkHealth(forceCheck);
+  if (health.state === 'connected') {
+    return { available: true };
+  }
+  return {
+    available: false,
+    reason:
+      health.lastError ||
+      'Jexa Source Server is offline or unreachable. Core AI chat and web search continue normally.',
+  };
+}
+
 interface InternalToolSpec {
   name: string;
   displayName: string;
@@ -479,7 +506,7 @@ interface InternalToolSpec {
   category: string;
   permissionLevel: 'read_only' | 'sensitive';
   defaultEnabled: boolean;
-  isAvailable: () => { available: boolean; reason?: string };
+  isAvailable: () => Promise<{ available: boolean; reason?: string }> | { available: boolean; reason?: string };
   parameters: {
     type: 'object';
     properties: Record<string, any>;
@@ -642,18 +669,24 @@ const TOOL_SPECS: InternalToolSpec[] = [
       const chatCheck = validateModelForRole(sel.primaryChatModel, 'chat');
       const dbReady = await localChatDb.ensureReady();
       const audioStats = await localChatDb.getAudioCacheStats();
+      const sourceStatus = await SourceBackendService.checkHealth(false);
 
       const recommendations: string[] = [];
       if (!hasGeminiKey) recommendations.push('Add GEMINI_API_KEY in Variables');
       if (!chatCheck.valid) recommendations.push('Choose a primary Gemini chat model in Settings');
       if (!hasTavilyKey) recommendations.push('Add TAVILY_API_KEY in Variables for live web search');
+      if (!sourceStatus.configured) {
+        recommendations.push('Optional: Set Jexa Source Server URL in Variables to enable code intelligence tools');
+      } else if (sourceStatus.state !== 'connected') {
+        recommendations.push(`Jexa Source Server (${sourceStatus.state}): ${sourceStatus.lastError || 'unreachable'}`);
+      }
 
       return {
         success: true,
         toolName: 'system_check',
         data: {
           overallStatus: hasGeminiKey && chatCheck.valid ? 'OK' : 'NEEDS_SETUP',
-          mode: 'Serverless On-Device (IndexedDB + Direct Provider APIs)',
+          mode: 'Hybrid Frontend-First (Direct AI + IndexedDB + Optional Jexa Source Server)',
           networkOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
           storageMode: getVariablesStorageMode(),
           indexedDbReady: dbReady,
@@ -668,6 +701,14 @@ const TOOL_SPECS: InternalToolSpec[] = [
           },
           search: {
             tavilyConfigured: hasTavilyKey,
+          },
+          sourceBackend: {
+            configured: sourceStatus.configured,
+            state: sourceStatus.state,
+            mode: sourceStatus.mode || 'unconfigured',
+            repository: sourceStatus.repository || null,
+            branch: sourceStatus.branch || null,
+            lastError: sourceStatus.lastError || null,
           },
           recommendations,
         },
@@ -704,63 +745,167 @@ const TOOL_SPECS: InternalToolSpec[] = [
       };
     },
   },
-  // Server filesystem tools explicitly marked unavailable in serverless runtime
+  // Read-only repository source-code intelligence tools backed by independent Jexa Source Server
   {
     name: 'list_source_files',
     displayName: 'List Source Files',
-    description: 'Browse repository source directories (requires server filesystem access).',
+    description:
+      'Browse repository directories, files, and extension structure via the connected read-only Jexa Source Server.',
     category: 'code',
     permissionLevel: 'sensitive',
-    defaultEnabled: false,
-    isAvailable: () => ({
-      available: false,
-      reason: 'Requires server-side filesystem access; disabled in serverless browser/APK builds.',
-    }),
-    parameters: { type: 'object', properties: {} },
-    execute: async () => ({
-      success: false,
-      toolName: 'list_source_files',
-      error: 'Repository filesystem access is unavailable in serverless browser mode.',
-      executionTimeMs: 0,
-    }),
+    defaultEnabled: true,
+    isAvailable: () => getSourceBackendAvailability(false),
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Optional relative repository directory path (omit or empty for root).',
+        },
+        depth: {
+          type: 'number',
+          description: 'Directory recursion depth (1-6, default 2).',
+        },
+        extension: {
+          type: 'string',
+          description: 'Optional file extension filter such as .ts or .tsx.',
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum entries to return (1-400).',
+        },
+      },
+    },
+    execute: async (args) => {
+      const started = Date.now();
+      const res = await SourceBackendService.listSourceFiles({
+        path: typeof args?.path === 'string' ? args.path : undefined,
+        depth: typeof args?.depth === 'number' ? args.depth : undefined,
+        extension: typeof args?.extension === 'string' ? args.extension : undefined,
+        limit: typeof args?.limit === 'number' ? args.limit : undefined,
+      });
+      return {
+        success: res.ok,
+        toolName: 'list_source_files',
+        data: res.data,
+        error: res.error,
+        executionTimeMs: Date.now() - started,
+      };
+    },
   },
   {
     name: 'read_source_file',
     displayName: 'Read Source File',
-    description: 'Read repository source files (requires server filesystem access).',
+    description:
+      'Read line ranges from a repository source file via the connected read-only Jexa Source Server.',
     category: 'code',
     permissionLevel: 'sensitive',
-    defaultEnabled: false,
-    isAvailable: () => ({
-      available: false,
-      reason: 'Requires server-side filesystem access; disabled in serverless browser/APK builds.',
-    }),
-    parameters: { type: 'object', properties: {} },
-    execute: async () => ({
-      success: false,
-      toolName: 'read_source_file',
-      error: 'Repository filesystem access is unavailable in serverless browser mode.',
-      executionTimeMs: 0,
-    }),
+    defaultEnabled: true,
+    isAvailable: () => getSourceBackendAvailability(false),
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Relative path to the source file inside the repository.',
+        },
+        startLine: {
+          type: 'number',
+          description: '1-based starting line number (default 1).',
+        },
+        endLine: {
+          type: 'number',
+          description: '1-based ending line number (max 400 lines per read).',
+        },
+      },
+      required: ['path'],
+    },
+    execute: async (args) => {
+      const started = Date.now();
+      const filePath = typeof args?.path === 'string' ? args.path.trim() : '';
+      if (!filePath) {
+        return {
+          success: false,
+          toolName: 'read_source_file',
+          error: 'File path is required.',
+          executionTimeMs: Date.now() - started,
+        };
+      }
+      const res = await SourceBackendService.readSourceFile({
+        path: filePath,
+        startLine: typeof args?.startLine === 'number' ? args.startLine : undefined,
+        endLine: typeof args?.endLine === 'number' ? args.endLine : undefined,
+      });
+      return {
+        success: res.ok,
+        toolName: 'read_source_file',
+        data: res.data,
+        error: res.error,
+        executionTimeMs: Date.now() - started,
+      };
+    },
   },
   {
     name: 'search_code',
     displayName: 'Search Code',
-    description: 'Search across server repository source files (requires server filesystem access).',
+    description:
+      'Search across repository source files for symbols, functions, errors, or definitions via Jexa Source Server.',
     category: 'code',
     permissionLevel: 'sensitive',
-    defaultEnabled: false,
-    isAvailable: () => ({
-      available: false,
-      reason: 'Requires server-side filesystem access; disabled in serverless browser/APK builds.',
-    }),
-    parameters: { type: 'object', properties: {} },
-    execute: async () => ({
-      success: false,
-      toolName: 'search_code',
-      error: 'Repository filesystem access is unavailable in serverless browser mode.',
-      executionTimeMs: 0,
-    }),
+    defaultEnabled: true,
+    isAvailable: () => getSourceBackendAvailability(false),
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Text or symbol name to search for across source files.',
+        },
+        path: {
+          type: 'string',
+          description: 'Optional relative directory prefix to narrow the search.',
+        },
+        extension: {
+          type: 'string',
+          description: 'Optional file extension filter (e.g. .ts).',
+        },
+        caseSensitive: {
+          type: 'boolean',
+          description: 'Whether to perform a case-sensitive match (default false).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum matches to return (1-80).',
+        },
+      },
+      required: ['query'],
+    },
+    execute: async (args) => {
+      const started = Date.now();
+      const query = typeof args?.query === 'string' ? args.query.trim() : '';
+      if (!query) {
+        return {
+          success: false,
+          toolName: 'search_code',
+          error: 'Search query is required.',
+          executionTimeMs: Date.now() - started,
+        };
+      }
+      const res = await SourceBackendService.searchCode({
+        query,
+        path: typeof args?.path === 'string' ? args.path : undefined,
+        extension: typeof args?.extension === 'string' ? args.extension : undefined,
+        caseSensitive: typeof args?.caseSensitive === 'boolean' ? args.caseSensitive : undefined,
+        limit: typeof args?.limit === 'number' ? args.limit : undefined,
+      });
+      return {
+        success: res.ok,
+        toolName: 'search_code',
+        data: res.data,
+        error: res.error,
+        executionTimeMs: Date.now() - started,
+      };
+    },
   },
 ];
 
@@ -770,47 +915,50 @@ export const ClientToolsService = {
     await ensureHydrated();
     const today = getTodayUtcDate();
 
-    const tools: ClientToolStatusItem[] = TOOL_SPECS.map((spec) => {
-      const avail = spec.isAvailable();
-      const enabled = togglesMap.has(spec.name)
-        ? Boolean(togglesMap.get(spec.name))
-        : spec.defaultEnabled;
-      const st = statsMap.get(spec.name);
-      const totalCalls = st?.totalCalls || 0;
-      const successCount = st?.successCount || 0;
-      const failureCount = st?.failureCount || 0;
-      const callsToday = st && st.todayDate === today ? st.callsToday : 0;
+    const tools: ClientToolStatusItem[] = await Promise.all(
+      TOOL_SPECS.map(async (spec) => {
+        const avail = await spec.isAvailable();
+        const enabled = togglesMap.has(spec.name)
+          ? Boolean(togglesMap.get(spec.name))
+          : spec.defaultEnabled;
+        const st = statsMap.get(spec.name);
+        const totalCalls = st?.totalCalls || 0;
+        const successCount = st?.successCount || 0;
+        const failureCount = st?.failureCount || 0;
+        const callsToday = st && st.todayDate === today ? st.callsToday : 0;
 
-      return {
-        name: spec.name,
-        displayName: spec.displayName,
-        description: spec.description,
-        category: spec.category,
-        permissionLevel: spec.permissionLevel,
-        enabled: avail.available ? enabled : false,
-        available: avail.available,
-        unavailableReason: avail.reason,
-        callsToday,
-        totalCalls,
-        successCount,
-        failureCount,
-        successRate: totalCalls > 0 ? Math.round((successCount / totalCalls) * 100) : null,
-        avgDurationMs: totalCalls > 0 ? Math.round((st?.totalDurationMs || 0) / totalCalls) : 0,
-        lastUsedAt: st?.lastUsedAt || null,
-        lastError: st?.lastError || null,
-      };
-    });
+        return {
+          name: spec.name,
+          displayName: spec.displayName,
+          description: spec.description,
+          category: spec.category,
+          permissionLevel: spec.permissionLevel,
+          enabled: avail.available ? enabled : false,
+          available: avail.available,
+          unavailableReason: avail.reason,
+          callsToday,
+          totalCalls,
+          successCount,
+          failureCount,
+          successRate: totalCalls > 0 ? Math.round((successCount / totalCalls) * 100) : null,
+          avgDurationMs: totalCalls > 0 ? Math.round((st?.totalDurationMs || 0) / totalCalls) : 0,
+          lastUsedAt: st?.lastUsedAt || null,
+          lastError: st?.lastError || null,
+        };
+      })
+    );
 
     return { tools };
   },
 
   async toggleTool(toolName: string, enabled?: boolean): Promise<{ success: boolean; toolName: string; enabled: boolean }> {
+    await initVariablesStorage();
     await ensureHydrated();
     const spec = TOOL_SPECS.find((t) => t.name === toolName);
     if (!spec) {
       throw new Error(`Unknown tool: ${toolName}`);
     }
-    const avail = spec.isAvailable();
+    const avail = await spec.isAvailable();
     if (!avail.available) {
       return { success: false, toolName, enabled: false };
     }
@@ -835,13 +983,21 @@ export const ClientToolsService = {
       };
     }
 
-    const avail = spec.isAvailable();
+    const isSourceTool =
+      toolName === 'list_source_files' ||
+      toolName === 'read_source_file' ||
+      toolName === 'search_code';
+
+    const avail = isSourceTool
+      ? await getSourceBackendAvailability(true)
+      : await spec.isAvailable();
+
     if (!avail.available) {
       return {
         success: false,
         toolName,
         durationMs: 0,
-        message: avail.reason || 'Tool unavailable in serverless browser environment.',
+        message: avail.reason || 'Tool is currently unavailable.',
         error: avail.reason,
       };
     }
@@ -853,6 +1009,16 @@ export const ClientToolsService = {
       testArgs = { url: 'https://example.com' };
     } else if (toolName === 'recent_errors') {
       testArgs = { limit: 5 };
+    } else if (toolName === 'list_source_files') {
+      testArgs = { depth: 1, limit: 15 };
+    } else if (toolName === 'read_source_file') {
+      const treeProbe = await SourceBackendService.listSourceFiles({ depth: 2, limit: 10 });
+      const firstFile = treeProbe.ok && Array.isArray(treeProbe.data?.files)
+        ? treeProbe.data.files[0]?.path
+        : undefined;
+      testArgs = { path: firstFile || 'package.json', startLine: 1, endLine: 25 };
+    } else if (toolName === 'search_code') {
+      testArgs = { query: 'export', limit: 5 };
     }
 
     const res = await this.executeTool(toolName, testArgs);
@@ -869,10 +1035,12 @@ export const ClientToolsService = {
   },
 
   async isToolEnabledAndAvailable(toolName: string): Promise<boolean> {
+    await initVariablesStorage();
     await ensureHydrated();
     const spec = TOOL_SPECS.find((t) => t.name === toolName);
     if (!spec) return false;
-    if (!spec.isAvailable().available) return false;
+    const avail = await spec.isAvailable();
+    if (!avail.available) return false;
     return togglesMap.has(toolName) ? Boolean(togglesMap.get(toolName)) : spec.defaultEnabled;
   },
 
@@ -885,8 +1053,14 @@ export const ClientToolsService = {
     const declarations: Array<{ name: string; description: string; parameters: any }> = [];
     const toolNames: string[] = [];
 
-    for (const spec of TOOL_SPECS) {
-      const avail = spec.isAvailable();
+    const checks = await Promise.all(
+      TOOL_SPECS.map(async (spec) => ({
+        spec,
+        avail: await spec.isAvailable(),
+      }))
+    );
+
+    for (const { spec, avail } of checks) {
       const enabled = togglesMap.has(spec.name) ? Boolean(togglesMap.get(spec.name)) : spec.defaultEnabled;
       if (avail.available && enabled) {
         declarations.push({
@@ -906,6 +1080,7 @@ export const ClientToolsService = {
     args: Record<string, any> = {},
     messageId?: string
   ): Promise<ClientToolExecutionResult> {
+    await initVariablesStorage();
     await ensureHydrated();
     const startedAt = Date.now();
     const spec = TOOL_SPECS.find((t) => t.name === toolName);
@@ -918,7 +1093,7 @@ export const ClientToolsService = {
       };
     }
 
-    const avail = spec.isAvailable();
+    const avail = await spec.isAvailable();
     if (!avail.available) {
       recordToolStat(toolName, false, 0, avail.reason);
       return {

@@ -194,9 +194,10 @@ async function runTests() {
 
     // 6. Predefined Variables Registry discipline (no arbitrary names, no model names as keys)
     const keys = PREDEFINED_VARIABLES.map((v) => v.key);
-    assert.deepEqual(keys, ['GEMINI_API_KEY', 'TAVILY_API_KEY']);
+    assert.deepEqual(keys, ['GEMINI_API_KEY', 'TAVILY_API_KEY', 'JEXA_SOURCE_SERVER_URL']);
     assert.equal(isPredefinedVariableKey('GEMINI_API_KEY'), true);
     assert.equal(isPredefinedVariableKey('TAVILY_API_KEY'), true);
+    assert.equal(isPredefinedVariableKey('JEXA_SOURCE_SERVER_URL'), true);
     assert.equal(isPredefinedVariableKey('TEXT_AI_MODEL'), false, 'Models must not be API-key variables');
     assert.equal(isPredefinedVariableKey('VOICE_AI_MODEL'), false, 'Models must not be API-key variables');
     assert.equal(isPredefinedVariableKey('BACKEND_URL'), false, 'Obsolete backend URLs must not be registered');
@@ -229,17 +230,23 @@ async function runTests() {
 
     const settingsContent = fs.readFileSync(path.resolve('src/components/dialogs/SettingsDialog.tsx'), 'utf8');
     for (const label of [
-      'AI Models',
+      'AI & Models',
       'Voice & Speech',
-      'Variables',
-      'Developer Tools',
-      'Memory & Conversations',
-      'General',
+      'Personalization',
+      'Memory',
+      'Notifications',
+      'Appearance',
+      'Application',
     ]) {
       assert.ok(settingsContent.includes(label), `SettingsDialog must contain section '${label}'`);
     }
+    assert.equal(
+      settingsContent.includes("id: 'variables'"),
+      false,
+      'Variables category must be removed from SettingsDialog'
+    );
     assert.ok(settingsContent.includes('Choose a model'), 'SettingsDialog must include Choose a model placeholder');
-    console.log('[7] Frontend leak checks & 6 Settings sections verified: PASS');
+    console.log('[7] Frontend leak checks & 7 Settings categories verified: PASS');
 
     console.log('====================================================');
     console.log('ALL PERMANENT MODEL & SERVERLESS REGISTRY TESTS PASSED');
