@@ -1,4 +1,5 @@
 import {
+  AIActivityStatus,
   BrainProfile,
   ChatMessage,
   ChatResponsePayload,
@@ -6,6 +7,7 @@ import {
   ProviderStatus,
   SendMessagePayload,
   VoiceSynthesisRequest,
+  WebSearchResultItem,
   validateModelForRole,
   formatCleanProviderError,
 } from '../../shared/types';
@@ -15,6 +17,9 @@ import { initVariablesStorage } from './variablesStorage';
 import { assembleConversationContext } from '../../ai/brain/context-handler';
 import { cleanAndNormalizeResponseContent } from '../../ai/brain/response-cleaner';
 import { LocalUsageTracker, LocalUsagePurpose, LocalUsageStatusLabel } from './localUsageTracker';
+import { LocalErrorLog } from './localErrorLog';
+import { ClientToolsService } from './clientTools.service';
+import { ClientSearchDecisionService } from './searchDecision.service';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -46,8 +51,13 @@ export class LocalGeminiError extends Error {
 
 export interface LocalStreamCallbacks {
   onStatusUpdate?: (
-    status: string,
+    status: AIActivityStatus,
     details?: {
+      query?: string;
+      sourcesCount?: number;
+      sources?: WebSearchResultItem[];
+      searchStatus?: 'success' | 'failed' | 'missing_key' | 'unneeded' | 'no_results';
+      searchTrigger?: 'manual' | 'automatic' | 'none';
       provider?: string;
       model?: string;
       fallbackUsed?: boolean;
@@ -183,9 +193,35 @@ function resolveSavedVoiceName(requested?: string): string {
   );
 }
 
-function prepareSharedLocalPrompt(payload: SendMessagePayload): {
+type GeminiContentPart =
+  | { text: string; thought?: boolean }
+  | { functionCall: { name: string; args?: Record<string, any> } }
+  | { functionResponse: { name: string; response: { name: string; content: any } } };
+
+interface GeminiContentMessage {
+  role: 'user' | 'model';
+  parts: GeminiContentPart[];
+}
+
+function isSimpleGreetingOrMath(text: string): boolean {
+  const clean = (text || '').trim().toLowerCase();
+  if (!clean) return true;
+  if (/^(hi|hello|hey|yo|howdy|good\s+(morning|afternoon|evening)|how\s+are\s+you|sup|jexa|hey\s+jexa)\b[!.?]*$/i.test(clean)) {
+    return true;
+  }
+  if (/^\d+\s*[\+\-\*\/]\s*\d+[?]*$/.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
+function prepareSharedLocalPrompt(
+  payload: SendMessagePayload,
+  includeTools = false,
+  availableTools: string[] = []
+): {
   systemInstruction: string;
-  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  contents: GeminiContentMessage[];
   hasNoEmojiPreference?: boolean;
 } {
   const assembled = assembleConversationContext({
@@ -195,11 +231,11 @@ function prepareSharedLocalPrompt(payload: SendMessagePayload): {
     userContext: payload.userContext,
     isVoiceMode: Boolean(payload.isVoiceMode),
     isStandaloneOnDevice: true,
-    includeTools: false,
-    availableTools: [],
+    includeTools,
+    availableTools: availableTools.map((name) => ({ name })),
   });
 
-  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  const contents: GeminiContentMessage[] = [];
   for (const m of assembled.formattedMessages) {
     if (m.role === 'user' || m.role === 'assistant') {
       contents.push({
@@ -301,7 +337,7 @@ function mapHttpFailure(status: number, rawBody: string, model: string, fallback
 function parseLocalUsageMetadata(
   usage: any,
   systemInstruction: string,
-  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>,
+  contents: GeminiContentMessage[],
   responseText: string
 ): {
   promptTokens: number;
@@ -379,36 +415,56 @@ function parseLocalFailedUsage(usage: any): {
   return { usageStatus: 'UNKNOWN', isEstimated: false };
 }
 
-function extractTextFromCandidate(json: any): string {
+function extractCandidateParts(json: any): {
+  text: string;
+  functionCalls: Array<{ name: string; args: Record<string, any> }>;
+  rawParts: any[];
+} {
   const parts = json?.candidates?.[0]?.content?.parts;
-  if (!Array.isArray(parts)) return '';
-  return parts
+  if (!Array.isArray(parts)) {
+    return { text: '', functionCalls: [], rawParts: [] };
+  }
+  const text = parts
     .filter((p: any) => typeof p?.text === 'string' && !p?.thought)
     .map((p: any) => p.text)
     .join('');
+
+  const functionCalls = parts
+    .filter((p: any) => Boolean(p?.functionCall?.name))
+    .map((p: any) => ({
+      name: String(p.functionCall.name),
+      args: (p.functionCall.args && typeof p.functionCall.args === 'object' ? p.functionCall.args : {}) as Record<string, any>,
+    }));
+
+  return { text, functionCalls, rawParts: parts };
 }
 
-async function generateOnce(params: {
-  apiKey: string;
-  model: string;
-  systemInstruction: string;
-  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
-  temperature: number;
-  maxOutputTokens: number;
-  purpose?: LocalUsagePurpose;
-  messageId?: string;
-  isFailover?: boolean;
-  failoverFromModel?: string;
-  baseAttempt?: number;
-}): Promise<{
+interface LocalGenerateResult {
   content: string;
+  functionCalls: Array<{ name: string; args: Record<string, any> }>;
+  rawModelParts: any[];
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
   isEstimated: boolean;
   usageStatus: LocalUsageStatusLabel;
   estimationMethod?: string;
-}> {
+}
+
+async function generateOnce(params: {
+  apiKey: string;
+  model: string;
+  systemInstruction: string;
+  contents: GeminiContentMessage[];
+  temperature: number;
+  maxOutputTokens: number;
+  tools?: Array<{ functionDeclarations: any[] }>;
+  purpose?: LocalUsagePurpose;
+  messageId?: string;
+  isFailover?: boolean;
+  failoverFromModel?: string;
+  baseAttempt?: number;
+}): Promise<LocalGenerateResult> {
   const generationConfig: Record<string, any> = {
     maxOutputTokens: params.maxOutputTokens,
   };
@@ -425,6 +481,15 @@ async function generateOnce(params: {
     const effectiveAttempt = baseAttempt + attempt - 1;
     const isRetry = Boolean(params.isFailover) || attempt > 1;
 
+    const requestBody: Record<string, any> = {
+      systemInstruction: { parts: [{ text: params.systemInstruction }] },
+      contents: params.contents,
+      generationConfig,
+    };
+    if (params.tools && params.tools.length > 0) {
+      requestBody.tools = params.tools;
+    }
+
     try {
       const res = await fetch(
         `${GEMINI_API_BASE}/models/${encodeURIComponent(params.model)}:generateContent`,
@@ -434,11 +499,7 @@ async function generateOnce(params: {
             'Content-Type': 'application/json',
             'x-goog-api-key': params.apiKey,
           },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: params.systemInstruction }] },
-            contents: params.contents,
-            generationConfig,
-          }),
+          body: JSON.stringify(requestBody),
           signal: controller.signal,
         }
       );
@@ -449,12 +510,12 @@ async function generateOnce(params: {
       }
 
       const json = rawText ? JSON.parse(rawText) : {};
-      const content = extractTextFromCandidate(json);
+      const extracted = extractCandidateParts(json);
       const parsedUsage = parseLocalUsageMetadata(
         json?.usageMetadata,
         params.systemInstruction,
         params.contents,
-        content
+        extracted.text
       );
 
       LocalUsageTracker.recordAICall({
@@ -476,7 +537,12 @@ async function generateOnce(params: {
         failoverFromModel: params.failoverFromModel,
       });
 
-      return { content, ...parsedUsage };
+      return {
+        content: extracted.text,
+        functionCalls: extracted.functionCalls,
+        rawModelParts: extracted.rawParts,
+        ...parsedUsage,
+      };
     } catch (err: any) {
       const mapped =
         err instanceof LocalGeminiError
@@ -512,6 +578,13 @@ async function generateOnce(params: {
         errorCode: mapped.code,
         errorMessage: mapped.message,
       });
+      LocalErrorLog.record({
+        source: 'gemini_chat',
+        code: mapped.code,
+        model: params.model,
+        statusCode: mapped.status,
+        message: mapped.message,
+      });
 
       if (attempt < 2 && isTransientLocalFailure(mapped)) {
         await new Promise((r) => setTimeout(r, 400 + Math.floor(Math.random() * 150)));
@@ -529,24 +602,17 @@ async function streamOnce(params: {
   apiKey: string;
   model: string;
   systemInstruction: string;
-  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  contents: GeminiContentMessage[];
   temperature: number;
   maxOutputTokens: number;
+  tools?: Array<{ functionDeclarations: any[] }>;
   onChunk?: (chunk: string) => void;
   purpose?: LocalUsagePurpose;
   messageId?: string;
   isFailover?: boolean;
   failoverFromModel?: string;
   baseAttempt?: number;
-}): Promise<{
-  content: string;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  isEstimated: boolean;
-  usageStatus: LocalUsageStatusLabel;
-  estimationMethod?: string;
-}> {
+}): Promise<LocalGenerateResult> {
   const generationConfig: Record<string, any> = {
     maxOutputTokens: params.maxOutputTokens,
   };
@@ -559,6 +625,15 @@ async function streamOnce(params: {
   const streamStart = Date.now();
   let effectiveAttempt = params.baseAttempt ?? 1;
   let recordedStreamAttempt = false;
+
+  const requestBody: Record<string, any> = {
+    systemInstruction: { parts: [{ text: params.systemInstruction }] },
+    contents: params.contents,
+    generationConfig,
+  };
+  if (params.tools && params.tools.length > 0) {
+    requestBody.tools = params.tools;
+  }
 
   try {
     let res: Response | null = null;
@@ -575,11 +650,7 @@ async function streamOnce(params: {
             Accept: 'text/event-stream, application/json',
             'x-goog-api-key': params.apiKey,
           },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: params.systemInstruction }] },
-            contents: params.contents,
-            generationConfig,
-          }),
+          body: JSON.stringify(requestBody),
           signal: controller.signal,
         }
       );
@@ -628,6 +699,8 @@ async function streamOnce(params: {
     let buffer = '';
     let fullText = '';
     let usage: any = null;
+    const collectedFunctionCalls: Array<{ name: string; args: Record<string, any> }> = [];
+    const collectedRawParts: any[] = [];
 
     while (true) {
       const { done, value } = await reader.read();
@@ -650,10 +723,16 @@ async function streamOnce(params: {
             if (parsed?.usageMetadata) {
               usage = parsed.usageMetadata;
             }
-            const piece = extractTextFromCandidate(parsed);
-            if (piece) {
-              fullText += piece;
-              params.onChunk?.(piece);
+            const extracted = extractCandidateParts(parsed);
+            if (extracted.rawParts.length > 0) {
+              collectedRawParts.push(...extracted.rawParts);
+            }
+            if (extracted.functionCalls.length > 0) {
+              collectedFunctionCalls.push(...extracted.functionCalls);
+            }
+            if (extracted.text) {
+              fullText += extracted.text;
+              params.onChunk?.(extracted.text);
             }
           } catch {
             // Skip malformed SSE event
@@ -684,7 +763,12 @@ async function streamOnce(params: {
       failoverFromModel: params.failoverFromModel,
     });
 
-    return { content: fullText, ...parsedUsage };
+    return {
+      content: fullText,
+      functionCalls: collectedFunctionCalls,
+      rawModelParts: collectedRawParts,
+      ...parsedUsage,
+    };
   } catch (err: any) {
     const mapped =
       err instanceof LocalGeminiError
@@ -721,11 +805,51 @@ async function streamOnce(params: {
         errorCode: mapped.code,
         errorMessage: mapped.message,
       });
+      LocalErrorLog.record({
+        source: 'gemini_stream',
+        code: mapped.code,
+        model: params.model,
+        statusCode: mapped.status,
+        message: mapped.message,
+      });
     }
     throw mapped;
   } finally {
     clearTimeout(timer);
   }
+}
+
+function buildLocalToolFallbackAnswer(
+  executedTools: Array<{ name: string; data: any }>,
+  sources: WebSearchResultItem[],
+  searchQuery: string
+): string {
+  const parts: string[] = [];
+  if (sources.length > 0) {
+    const formatted = sources
+      .slice(0, 5)
+      .map((s, i) => `${i + 1}. [**${s.title}**](${s.url})\n   ${(s.content || '').slice(0, 220)}`)
+      .join('\n\n');
+    parts.push(`### Web Results${searchQuery ? ` for "${searchQuery}"` : ''}\n\n${formatted}`);
+  }
+  for (const t of executedTools) {
+    if (t.name !== 'web_search' && t.data) {
+      try {
+        parts.push(`### ${t.name}\n\`\`\`json\n${JSON.stringify(t.data, null, 2).slice(0, 1200)}\n\`\`\``);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return parts.join('\n\n');
+}
+
+function getToolStatusLabel(toolName: string): AIActivityStatus {
+  if (toolName === 'web_search') return 'Searching the web…';
+  if (toolName === 'open_link') return 'Opening page…';
+  if (toolName === 'system_check') return 'Checking servers…';
+  if (toolName === 'recent_errors') return 'Reading error logs…';
+  return 'Selecting tool...';
 }
 
 export const LocalGeminiService = {
@@ -847,146 +971,17 @@ export const LocalGeminiService = {
         },
       ],
       database: {
-        type: 'in_memory_fallback',
-        isConfigured: false,
-        status: 'unconfigured_fallback',
+        type: 'indexeddb',
+        isConfigured: true,
+        status: 'connected',
       },
       isProductionReady: hasTextKey && hasTextModel && hasVoiceKey && hasVoiceModel,
     };
   },
 
-  async sendMessage(payload: SendMessagePayload): Promise<ChatResponsePayload> {
-    await initVariablesStorage();
-    const cfg = LocalConfigManager.getGeminiConfig();
-    const primaryCandidate = resolveSavedChatModel(payload.textModel, cfg.textModel);
-    const primaryCheck = validateModelForRole(primaryCandidate, 'chat');
-    if (!primaryCheck.valid) {
-      throw new LocalGeminiError(
-        primaryCheck.error || 'Choose a primary Gemini chat model in Settings.',
-        400,
-        primaryCheck.code || 'MODEL_NOT_SELECTED',
-        primaryCandidate || undefined
-      );
-    }
-
-    if (!cfg.apiKey) {
-      throw new LocalGeminiError(
-        'GEMINI_API_KEY is not configured. Open Variables in the sidebar to add your GEMINI_API_KEY.',
-        503,
-        'MISSING_CREDENTIALS'
-      );
-    }
-
-    const primaryModel = primaryCheck.cleaned;
-    const backupEnabled =
-      payload.backupEnabled !== undefined ? Boolean(payload.backupEnabled) : cfg.backupEnabled;
-    const backupModel = resolveSavedBackupModel(payload.backupModel, cfg.backupModel);
-    if (backupEnabled && backupModel) {
-      const backupCheck = validateModelForRole(backupModel, 'backup');
-      if (!backupCheck.valid) {
-        throw new LocalGeminiError(
-          backupCheck.error || 'Invalid backup Gemini model.',
-          400,
-          backupCheck.code || 'INVALID_MODEL_TYPE',
-          backupModel
-        );
-      }
-    }
-
-    const { systemInstruction, contents, hasNoEmojiPreference } = prepareSharedLocalPrompt(payload);
-    const startedAt = Date.now();
-    const userMessageId = payload.messageId?.trim() || `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-
-    const candidates = buildLocalFallbackOrder(primaryModel, backupModel, backupEnabled);
-    let usedModel = primaryModel;
-    let fallbackUsed = false;
-    let result: {
-      content: string;
-      promptTokens: number;
-      completionTokens: number;
-      totalTokens: number;
-      isEstimated: boolean;
-      usageStatus: LocalUsageStatusLabel;
-      estimationMethod?: string;
-    } | null = null;
-    let lastError: any = null;
-
-    for (let i = 0; i < candidates.length; i++) {
-      const model = candidates[i];
-      const isFailover = i > 0;
-      if (isFailover) {
-        fallbackUsed = true;
-      }
-      try {
-        result = await generateOnce({
-          apiKey: cfg.apiKey,
-          model,
-          systemInstruction,
-          contents,
-          temperature: cfg.temperature,
-          maxOutputTokens: cfg.maxTokens,
-          purpose: 'chat',
-          messageId: userMessageId,
-          isFailover,
-          failoverFromModel: isFailover ? candidates[i - 1] : undefined,
-          baseAttempt: i + 1,
-        });
-        usedModel = model;
-        break;
-      } catch (err: any) {
-        lastError = err;
-        if (err?.code === 'AUTHENTICATION_ERROR' || err?.code === 'MISSING_CREDENTIALS' || err?.status === 401 || err?.status === 403) {
-          throw err;
-        }
-      }
-    }
-
-    if (!result) {
-      if (lastError && typeof lastError === 'object') {
-        lastError.fallbackUsed = fallbackUsed;
-      }
-      throw lastError;
-    }
-
-    const isFirstTurn = !Array.isArray(payload.history) || payload.history.length === 0;
-    const userAskedIdentity = /^(who\s+are\s+you|what\s+is\s+your\s+name|what\s+can\s+you\s+do|tell\s+me\s+about\s+yourself)\b/i.test(
-      (payload.message || '').trim()
-    );
-    const cleanedContent = cleanAndNormalizeResponseContent(result.content, {
-      isFirstTurn,
-      userAskedIdentity,
-      stripEmojis: hasNoEmojiPreference,
-    });
-
-    const message: ChatMessage = {
-      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      conversationId: payload.conversationId || `conv-${Date.now()}`,
-      role: 'assistant',
-      content: cleanedContent || result.content,
-      createdAt: new Date().toISOString(),
-      status: 'complete',
-      metadata: {
-        provider: 'gemini',
-        model: usedModel,
-        fallbackUsed,
-        tokens: result.totalTokens,
-        inputTokens: result.promptTokens,
-        outputTokens: result.completionTokens,
-        tokensEstimated: result.isEstimated,
-        usageStatus: result.usageStatus,
-        latencyMs: Date.now() - startedAt,
-      },
-    };
-
-    return {
-      conversationId: message.conversationId,
-      message,
-      isNewConversation: !payload.conversationId,
-    };
-  },
-
-  async sendMessageStream(
+  async _runLocalChatPipeline(
     payload: SendMessagePayload,
+    streamMode: boolean,
     callbacks?: LocalStreamCallbacks
   ): Promise<ChatResponsePayload> {
     await initVariablesStorage();
@@ -1026,111 +1021,378 @@ export const LocalGeminiService = {
       }
     }
 
-    const { systemInstruction, contents, hasNoEmojiPreference } = prepareSharedLocalPrompt(payload);
     const startedAt = Date.now();
-    const userMessageId = payload.messageId?.trim() || `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const userMessageId =
+      payload.messageId?.trim() || `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    if (streamMode) {
+      callbacks?.onStatusUpdate?.('Thinking...', {
+        provider: 'gemini',
+        model: primaryModel,
+        fallbackUsed: false,
+      });
+    }
+
+    // 1. Evaluate client search decision & execute Tavily pre-search if needed
+    const recentDialogue = Array.isArray(payload.history)
+      ? payload.history
+          .slice(-4)
+          .map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 160)}`)
+          .join('\n')
+      : undefined;
+
+    const searchDecision = ClientSearchDecisionService.evaluate(
+      payload.message,
+      payload.userContext,
+      recentDialogue
+    );
+
+    let searchResults: WebSearchResultItem[] = [];
+    let searchPerformed = false;
+    let searchStatus: 'success' | 'failed' | 'missing_key' | 'unneeded' | 'no_results' = 'unneeded';
+    let searchError: string | undefined;
+    let searchQuery = '';
+    const searchTrigger: 'manual' | 'automatic' | 'none' = searchDecision.isManual
+      ? 'manual'
+      : searchDecision.shouldSearch
+      ? 'automatic'
+      : 'none';
+
+    const executedTools: Array<{ name: string; data: any }> = [];
+    let injectedContextPrefix = '';
+
+    if (searchDecision.shouldSearch) {
+      const webSearchEnabled = await ClientToolsService.isToolEnabledAndAvailable('web_search');
+      const openLinkEnabled = await ClientToolsService.isToolEnabledAndAvailable('open_link');
+      const hasTavilyKey = Boolean((LocalConfigManager.get('TAVILY_API_KEY') || '').trim());
+
+      searchQuery = searchDecision.query;
+      searchPerformed = true;
+
+      if (!hasTavilyKey) {
+        searchStatus = 'missing_key';
+        searchError =
+          'TAVILY_API_KEY is not configured in Variables. Live web search is disabled until added.';
+        injectedContextPrefix =
+          `[System notice: Live web search was requested for "${searchQuery}", but TAVILY_API_KEY is not configured in Variables. Be honest that you cannot browse the live web right now without fabricating live facts.]\n\n`;
+        callbacks?.onStatusUpdate?.('Search failed — retry available', {
+          query: searchQuery,
+          error: searchError,
+          searchStatus: 'missing_key',
+          searchTrigger,
+        });
+      } else if (searchDecision.urlsToInspect && searchDecision.urlsToInspect.length > 0 && openLinkEnabled) {
+        callbacks?.onStatusUpdate?.('Opening page…', {
+          query: searchDecision.urlsToInspect[0],
+          searchTrigger,
+        });
+        const inspected: string[] = [];
+        for (const url of searchDecision.urlsToInspect.slice(0, 2)) {
+          const linkRes = await ClientToolsService.executeTool('open_link', { url }, userMessageId);
+          if (linkRes.success && linkRes.data?.text) {
+            executedTools.push({ name: 'open_link', data: linkRes.data });
+            inspected.push(`[URL: ${linkRes.data.url}]\n${linkRes.data.text}`);
+            searchResults.push({
+              title: linkRes.data.title || linkRes.data.domain || url,
+              url: linkRes.data.url || url,
+              content: String(linkRes.data.text).slice(0, 320),
+              domain: linkRes.data.domain,
+              isAccessible: true,
+            });
+          }
+        }
+        if (inspected.length > 0) {
+          searchStatus = 'success';
+          injectedContextPrefix = `[Extracted Web Page Content]\n${inspected.join('\n\n')}\n\n`;
+          callbacks?.onStatusUpdate?.('Reading sources...', {
+            query: searchQuery,
+            sourcesCount: searchResults.length,
+            sources: searchResults,
+            searchStatus: 'success',
+            searchTrigger,
+          });
+        } else {
+          searchStatus = 'failed';
+          searchError = 'Could not extract readable content from the URL.';
+        }
+      } else if (webSearchEnabled) {
+        callbacks?.onStatusUpdate?.('Searching the web…', {
+          query: searchQuery,
+          searchTrigger,
+        });
+        const wsRes = await ClientToolsService.executeTool(
+          'web_search',
+          { query: searchQuery, maxResults: 5 },
+          userMessageId
+        );
+        if (wsRes.success && wsRes.sources && wsRes.sources.length > 0) {
+          searchResults = wsRes.sources;
+          searchStatus = 'success';
+          executedTools.push({ name: 'web_search', data: wsRes.data });
+          const snippetBlock = searchResults
+            .slice(0, 5)
+            .map(
+              (s, idx) =>
+                `[${idx + 1}] ${s.title} (${s.url})${s.publishedDate ? ` [${s.publishedDate}]` : ''}\n${s.content.slice(0, 420)}`
+            )
+            .join('\n\n');
+          injectedContextPrefix = `[Live Web Search Results for "${searchQuery}"]\n${snippetBlock}\n\nCite relevant URLs cleanly in your answer.\n\n`;
+          callbacks?.onStatusUpdate?.('Reading sources...', {
+            query: searchQuery,
+            sourcesCount: searchResults.length,
+            sources: searchResults,
+            searchStatus: 'success',
+            searchTrigger,
+          });
+        } else if (wsRes.success) {
+          searchStatus = 'no_results';
+          injectedContextPrefix = `[Live Web Search for "${searchQuery}" returned 0 results. Answer carefully and note that no live web matches were found.]\n\n`;
+        } else {
+          searchStatus = 'failed';
+          searchError = wsRes.error || 'Web search failed.';
+          callbacks?.onStatusUpdate?.('Search failed — retry available', {
+            query: searchQuery,
+            error: searchError,
+            searchStatus: 'failed',
+            searchTrigger,
+          });
+        }
+      }
+    }
+
+    // 2. Prepare prompt & compact tool declarations (omit tool schemas on trivial greetings/math)
+    const skipToolsForTurn = isSimpleGreetingOrMath(payload.message);
+    const { declarations, toolNames } = skipToolsForTurn
+      ? { declarations: [], toolNames: [] }
+      : await ClientToolsService.getEnabledGeminiDeclarations();
+
+    const { systemInstruction, contents, hasNoEmojiPreference } = prepareSharedLocalPrompt(
+      payload,
+      declarations.length > 0,
+      toolNames
+    );
+
+    if (injectedContextPrefix && contents.length > 0) {
+      const lastUserIdx = contents.length - 1;
+      const existingText =
+        (contents[lastUserIdx].parts[0] as { text?: string })?.text || payload.message;
+      contents[lastUserIdx] = {
+        role: 'user',
+        parts: [{ text: `${injectedContextPrefix}User message:\n${existingText}` }],
+      };
+    }
+
+    const toolsPayload =
+      declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined;
 
     const candidates = buildLocalFallbackOrder(primaryModel, backupModel, backupEnabled);
     let usedModel = primaryModel;
     let fallbackUsed = false;
     let streamedAnyChunk = false;
-    let result: {
-      content: string;
-      promptTokens: number;
-      completionTokens: number;
-      totalTokens: number;
-      isEstimated: boolean;
-      usageStatus: LocalUsageStatusLabel;
-      estimationMethod?: string;
-    } | null = null;
+    let totalPromptTokens = 0;
+    let totalCompletionTokens = 0;
+    let anyEstimated = false;
+    let finalContent = '';
+
+    const activeContents: GeminiContentMessage[] = [...contents];
+    const MAX_TOOL_ROUNDS = 3;
+    let round = 0;
     let lastError: any = null;
+    let pipelineSucceeded = false;
 
-    for (let i = 0; i < candidates.length; i++) {
-      const model = candidates[i];
-      const isFallback = i > 0;
-      if (isFallback) {
-        fallbackUsed = true;
-        callbacks?.onStatusUpdate?.('Retrying…', {
-          provider: 'gemini',
-          model,
-          fallbackUsed: true,
-        });
-      } else {
-        callbacks?.onStatusUpdate?.('Thinking...', {
-          provider: 'gemini',
-          model,
-          fallbackUsed: false,
-        });
-      }
+    while (round <= MAX_TOOL_ROUNDS) {
+      let roundResult: LocalGenerateResult | null = null;
+      const isFinalRound = round === MAX_TOOL_ROUNDS;
+      const activeTools = isFinalRound ? undefined : toolsPayload;
+      const callPurpose: LocalUsagePurpose = round > 0 ? 'tool_round' : 'chat';
 
-      try {
-        result = await streamOnce({
-          apiKey: cfg.apiKey,
-          model,
-          systemInstruction,
-          contents,
-          temperature: cfg.temperature,
-          maxOutputTokens: cfg.maxTokens,
-          onChunk: (chunk) => {
-            if (chunk) streamedAnyChunk = true;
-            callbacks?.onChunk?.(chunk);
-          },
-          purpose: 'chat',
-          messageId: userMessageId,
-          isFailover: isFallback,
-          failoverFromModel: isFallback ? candidates[i - 1] : undefined,
-          baseAttempt: i + 1,
-        });
-        usedModel = model;
-        break;
-      } catch (err: any) {
-        lastError = err;
-        if (
-          streamedAnyChunk ||
-          err?.code === 'AUTHENTICATION_ERROR' ||
-          err?.code === 'MISSING_CREDENTIALS' ||
-          err?.status === 401 ||
-          err?.status === 403
-        ) {
-          throw err;
+      for (let i = 0; i < candidates.length; i++) {
+        const model = candidates[i];
+        const isFailover = i > 0;
+        if (isFailover) {
+          fallbackUsed = true;
+          if (streamMode) {
+            callbacks?.onStatusUpdate?.('Retrying…', {
+              provider: 'gemini',
+              model,
+              fallbackUsed: true,
+            });
+          }
+        }
+
+        try {
+          roundResult = streamMode
+            ? await streamOnce({
+                apiKey: cfg.apiKey,
+                model,
+                systemInstruction,
+                contents: activeContents,
+                temperature: cfg.temperature,
+                maxOutputTokens: cfg.maxTokens,
+                tools: activeTools,
+                onChunk: (chunk) => {
+                  if (chunk) streamedAnyChunk = true;
+                  callbacks?.onChunk?.(chunk);
+                },
+                purpose: callPurpose,
+                messageId: userMessageId,
+                isFailover,
+                failoverFromModel: isFailover ? candidates[i - 1] : undefined,
+                baseAttempt: i + 1,
+              })
+            : await generateOnce({
+                apiKey: cfg.apiKey,
+                model,
+                systemInstruction,
+                contents: activeContents,
+                temperature: cfg.temperature,
+                maxOutputTokens: cfg.maxTokens,
+                tools: activeTools,
+                purpose: callPurpose,
+                messageId: userMessageId,
+                isFailover,
+                failoverFromModel: isFailover ? candidates[i - 1] : undefined,
+                baseAttempt: i + 1,
+              });
+          usedModel = model;
+          break;
+        } catch (err: any) {
+          lastError = err;
+          if (
+            streamedAnyChunk ||
+            err?.code === 'AUTHENTICATION_ERROR' ||
+            err?.code === 'MISSING_CREDENTIALS' ||
+            err?.status === 401 ||
+            err?.status === 403
+          ) {
+            throw err;
+          }
         }
       }
-    }
 
-    if (!result) {
-      if (lastError && typeof lastError === 'object') {
-        lastError.fallbackUsed = fallbackUsed;
+      if (!roundResult) {
+        if (lastError && typeof lastError === 'object') {
+          lastError.fallbackUsed = fallbackUsed;
+        }
+        throw lastError;
       }
-      throw lastError;
+
+      totalPromptTokens += roundResult.promptTokens;
+      totalCompletionTokens += roundResult.completionTokens;
+      if (roundResult.isEstimated) anyEstimated = true;
+
+      if (roundResult.functionCalls.length > 0 && !isFinalRound) {
+        // Record the model's functionCall turn
+        activeContents.push({
+          role: 'model',
+          parts:
+            roundResult.rawModelParts.length > 0
+              ? roundResult.rawModelParts
+              : roundResult.functionCalls.map((fc) => ({
+                  functionCall: { name: fc.name, args: fc.args },
+                })),
+        });
+
+        // Execute every requested local tool
+        const responseParts: GeminiContentPart[] = [];
+        for (const fc of roundResult.functionCalls) {
+          callbacks?.onStatusUpdate?.(getToolStatusLabel(fc.name), {
+            query: typeof fc.args?.query === 'string' ? fc.args.query : undefined,
+            provider: 'gemini',
+            model: usedModel,
+          });
+
+          const toolRes = await ClientToolsService.executeTool(fc.name, fc.args, userMessageId);
+          executedTools.push({ name: fc.name, data: toolRes.data });
+
+          if (toolRes.sources && toolRes.sources.length > 0) {
+            searchResults = [...searchResults, ...toolRes.sources];
+            searchPerformed = true;
+            searchStatus = 'success';
+            if (!searchQuery && typeof fc.args?.query === 'string') {
+              searchQuery = fc.args.query;
+            }
+            callbacks?.onStatusUpdate?.('Reading sources...', {
+              query: searchQuery,
+              sourcesCount: searchResults.length,
+              sources: searchResults,
+              searchStatus: 'success',
+              searchTrigger: searchTrigger === 'none' ? 'automatic' : searchTrigger,
+            });
+          }
+
+          responseParts.push({
+            functionResponse: {
+              name: fc.name,
+              response: {
+                name: fc.name,
+                content: toolRes.success
+                  ? toolRes.data ?? { ok: true }
+                  : { error: toolRes.error || 'Tool execution failed' },
+              },
+            },
+          });
+        }
+
+        activeContents.push({
+          role: 'user',
+          parts: responseParts,
+        });
+
+        round += 1;
+        continue;
+      }
+
+      finalContent = roundResult.content;
+      pipelineSucceeded = true;
+      break;
     }
 
-    const isFirstTurnStream = !Array.isArray(payload.history) || payload.history.length === 0;
-    const userAskedIdentityStream = /^(who\s+are\s+you|what\s+is\s+your\s+name|what\s+can\s+you\s+do|tell\s+me\s+about\s+yourself)\b/i.test(
-      (payload.message || '').trim()
-    );
-    const cleanedStreamContent = cleanAndNormalizeResponseContent(result.content, {
-      isFirstTurn: isFirstTurnStream,
-      userAskedIdentity: userAskedIdentityStream,
+    if (!pipelineSucceeded && !finalContent && executedTools.length > 0) {
+      finalContent = buildLocalToolFallbackAnswer(executedTools, searchResults, searchQuery);
+    } else if (!finalContent.trim() && (executedTools.length > 0 || searchResults.length > 0)) {
+      finalContent = buildLocalToolFallbackAnswer(executedTools, searchResults, searchQuery);
+    }
+
+    const isFirstTurn = !Array.isArray(payload.history) || payload.history.length === 0;
+    const userAskedIdentity =
+      /^(who\s+are\s+you|what\s+is\s+your\s+name|what\s+can\s+you\s+do|tell\s+me\s+about\s+yourself)\b/i.test(
+        (payload.message || '').trim()
+      );
+    const cleanedContent = cleanAndNormalizeResponseContent(finalContent, {
+      isFirstTurn,
+      userAskedIdentity,
       stripEmojis: hasNoEmojiPreference,
     });
+
+    const finalText = cleanedContent || finalContent;
+    if (streamMode && !streamedAnyChunk && finalText) {
+      callbacks?.onChunk?.(finalText);
+    }
 
     const message: ChatMessage = {
       id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       conversationId: payload.conversationId || `conv-${Date.now()}`,
       role: 'assistant',
-      content: cleanedStreamContent || result.content,
+      content: finalText,
       createdAt: new Date().toISOString(),
       status: 'complete',
       metadata: {
         provider: 'gemini',
         model: usedModel,
         fallbackUsed,
-        tokens: result.totalTokens,
-        inputTokens: result.promptTokens,
-        outputTokens: result.completionTokens,
-        tokensEstimated: result.isEstimated,
-        usageStatus: result.usageStatus,
+        tokens: totalPromptTokens + totalCompletionTokens,
+        inputTokens: totalPromptTokens,
+        outputTokens: totalCompletionTokens,
+        tokensEstimated: anyEstimated,
+        usageStatus: anyEstimated ? 'ESTIMATED' : 'VERIFIED',
         latencyMs: Date.now() - startedAt,
+        sources: searchResults.length > 0 ? searchResults : undefined,
+        searchQuery: searchQuery || undefined,
+        searchPerformed,
+        searchStatus,
+        searchError,
+        searchTrigger,
       },
     };
 
@@ -1140,13 +1402,29 @@ export const LocalGeminiService = {
       isNewConversation: !payload.conversationId,
     };
 
-    callbacks?.onStatusUpdate?.('Answer complete', {
-      provider: 'gemini',
-      model: usedModel,
-      fallbackUsed,
-    });
-    callbacks?.onComplete?.(response);
+    if (streamMode) {
+      callbacks?.onStatusUpdate?.('Answer complete', {
+        provider: 'gemini',
+        model: usedModel,
+        fallbackUsed,
+        sources: searchResults.length > 0 ? searchResults : undefined,
+        searchStatus,
+        searchTrigger,
+      });
+      callbacks?.onComplete?.(response);
+    }
     return response;
+  },
+
+  async sendMessage(payload: SendMessagePayload): Promise<ChatResponsePayload> {
+    return this._runLocalChatPipeline(payload, false);
+  },
+
+  async sendMessageStream(
+    payload: SendMessagePayload,
+    callbacks?: LocalStreamCallbacks
+  ): Promise<ChatResponsePayload> {
+    return this._runLocalChatPipeline(payload, true, callbacks);
   },
 
   async generateConversationTitle(userMessage: string, assistantMessage?: string): Promise<string> {

@@ -1,8 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ArrowLeft,
-  Plus,
-  Search,
   KeyRound,
   Eye,
   EyeOff,
@@ -12,62 +10,88 @@ import {
   ShieldCheck,
   AlertTriangle,
   Check,
+  CheckCircle2,
+  XCircle,
+  Loader2,
   Lock,
+  FlaskConical,
+  Info,
 } from 'lucide-react';
 import {
-  StoredVariable,
-  deleteVariable,
+  PredefinedVariableEntry,
+  deletePredefinedVariableValue,
+  getPredefinedVariableEntries,
   getVariablesStorageMode,
   initVariablesStorage,
-  listVariables,
-  replaceVariable,
+  savePredefinedVariableValue,
   subscribeVariables,
-  validateVariableName,
+  testPredefinedVariable,
 } from '../../services/variablesStorage';
+import { PredefinedVariableKey } from '../../config/predefinedVariables';
 import { showToast } from '../../services/toast';
 
 interface VariablesPanelProps {
   onBack: () => void;
 }
 
-const SUGGESTED_VARIABLE_NAMES = [
-  'GEMINI_API_KEY',
-  'TEXT_AI_MODEL',
-  'VOICE_AI_MODEL',
-  'BACKEND_URL',
-];
+const STATUS_BADGE_MAP = {
+  not_configured: {
+    label: 'Not configured',
+    className: 'bg-slate-500/10 border-white/[0.1] text-slate-400',
+    dotClass: 'bg-slate-500',
+  },
+  saved: {
+    label: 'Saved',
+    className: 'bg-cyan-500/10 border-cyan-500/25 text-cyan-300',
+    dotClass: 'bg-cyan-400',
+  },
+  testing: {
+    label: 'Testing',
+    className: 'bg-indigo-500/10 border-indigo-500/30 text-indigo-300',
+    dotClass: 'bg-indigo-400',
+  },
+  verified: {
+    label: 'Verified',
+    className: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300',
+    dotClass: 'bg-emerald-400',
+  },
+  invalid: {
+    label: 'Invalid',
+    className: 'bg-rose-500/10 border-rose-500/30 text-rose-300',
+    dotClass: 'bg-rose-400',
+  },
+} as const;
 
 export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
-  const [variables, setVariables] = useState<StoredVariable[]>(() => listVariables());
+  const [entries, setEntries] = useState<PredefinedVariableEntry[]>(() =>
+    getPredefinedVariableEntries()
+  );
   const [storageMode, setStorageMode] = useState(() => getVariablesStorageMode());
   const [loading, setLoading] = useState(true);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [revealedKeys, setRevealedKeys] = useState<Set<string>>(() => new Set());
+  const [revealedKeys, setRevealedKeys] = useState<Set<PredefinedVariableKey>>(() => new Set());
 
-  // Add / Edit Modal state
-  const [editorOpen, setEditorOpen] = useState(false);
-  const [editingOriginalName, setEditingOriginalName] = useState<string | null>(null);
-  const [draftName, setDraftName] = useState('');
+  // Edit Modal state (value-only editor for a predefined variable)
+  const [editingEntry, setEditingEntry] = useState<PredefinedVariableEntry | null>(null);
   const [draftValue, setDraftValue] = useState('');
   const [showDraftValue, setShowDraftValue] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   // Delete Confirmation Modal state
-  const [deleteTargetName, setDeleteTargetName] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<PredefinedVariableEntry | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     let active = true;
     void initVariablesStorage().then(() => {
       if (!active) return;
-      setVariables(listVariables());
+      setEntries(getPredefinedVariableEntries());
       setStorageMode(getVariablesStorageMode());
       setLoading(false);
     });
 
     const unsubscribe = subscribeVariables(() => {
-      setVariables(listVariables());
+      setEntries(getPredefinedVariableEntries());
       setStorageMode(getVariablesStorageMode());
     });
 
@@ -80,106 +104,90 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
   // Android Hardware Back closes open modals cleanly before navigating away
   useEffect(() => {
     const handleHardwareBack = (e: Event) => {
-      if (deleteTargetName) {
+      if (deleteTarget) {
         e.preventDefault();
-        setDeleteTargetName(null);
+        setDeleteTarget(null);
         return;
       }
-      if (editorOpen) {
+      if (editingEntry) {
         e.preventDefault();
-        setEditorOpen(false);
+        setEditingEntry(null);
+        setDraftValue('');
       }
     };
     window.addEventListener('jexa:hardware-back', handleHardwareBack);
     return () => window.removeEventListener('jexa:hardware-back', handleHardwareBack);
-  }, [deleteTargetName, editorOpen]);
+  }, [deleteTarget, editingEntry]);
 
-  const filteredVariables = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return variables;
-    return variables.filter((v) => v.name.toLowerCase().includes(q));
-  }, [variables, searchQuery]);
-
-  const hasGeminiKey = useMemo(
-    () => variables.some((v) => v.name === 'GEMINI_API_KEY' && v.value.trim().length > 0),
-    [variables]
-  );
-
-  const toggleRevealKey = (name: string) => {
+  const toggleRevealKey = (key: PredefinedVariableKey) => {
     setRevealedKeys((prev) => {
       const next = new Set(prev);
-      if (next.has(name)) {
-        next.delete(name);
+      if (next.has(key)) {
+        next.delete(key);
       } else {
-        next.add(name);
+        next.add(key);
       }
       return next;
     });
   };
 
-  const openAddModal = (prefillName = '') => {
-    setEditingOriginalName(null);
-    setDraftName(prefillName);
-    setDraftValue('');
+  const openEditModal = (entry: PredefinedVariableEntry) => {
+    setEditingEntry(entry);
+    setDraftValue(entry.value || '');
     setShowDraftValue(false);
     setFormError(null);
-    setEditorOpen(true);
   };
 
-  const openEditModal = (item: StoredVariable) => {
-    setEditingOriginalName(item.name);
-    setDraftName(item.name);
-    setDraftValue(item.value);
-    setShowDraftValue(false);
-    setFormError(null);
-    setEditorOpen(true);
-  };
-
-  const handleSaveVariable = async (e: React.FormEvent) => {
+  const handleSaveValue = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!editingEntry) return;
     setFormError(null);
-
-    const validation = validateVariableName(draftName);
-    if (!validation.valid) {
-      setFormError(validation.error || 'Invalid variable name.');
-      return;
-    }
 
     if (!draftValue || draftValue.trim().length === 0) {
-      setFormError('Enter a value for this variable.');
+      setFormError('Paste a valid API key value.');
       return;
     }
 
     setSaving(true);
     try {
-      await replaceVariable(editingOriginalName, validation.name, draftValue);
-      setEditorOpen(false);
+      await savePredefinedVariableValue(editingEntry.key, draftValue);
+      const savedLabel = editingEntry.friendlyName;
+      setEditingEntry(null);
       setDraftValue('');
       setShowDraftValue(false);
-      showToast(editingOriginalName ? 'Variable updated' : 'Variable saved locally', 'success');
+      showToast(`${savedLabel} saved locally`, 'success');
     } catch (err: any) {
-      setFormError(err?.message || 'Unable to save variable.');
+      setFormError(err?.message || 'Unable to save key.');
     } finally {
       setSaving(false);
     }
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTargetName) return;
+    if (!deleteTarget) return;
     setDeleting(true);
     try {
-      await deleteVariable(deleteTargetName);
+      await deletePredefinedVariableValue(deleteTarget.key);
       setRevealedKeys((prev) => {
         const next = new Set(prev);
-        next.delete(deleteTargetName);
+        next.delete(deleteTarget.key);
         return next;
       });
-      setDeleteTargetName(null);
-      showToast('Variable deleted', 'info');
+      showToast(`${deleteTarget.friendlyName} removed`, 'info');
+      setDeleteTarget(null);
     } catch {
-      showToast('Could not delete variable.', 'error');
+      showToast('Could not remove key.', 'error');
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleTestKey = async (entry: PredefinedVariableEntry) => {
+    const result = await testPredefinedVariable(entry.key);
+    if (result.valid) {
+      showToast(result.message, 'success');
+    } else {
+      showToast(result.message, 'error');
     }
   };
 
@@ -187,14 +195,10 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
     storageMode === 'android_keystore'
       ? 'Android Keystore (Device Encrypted)'
       : storageMode === 'web_local_storage'
-      ? 'Local Browser Storage'
+      ? 'Local Device Storage'
       : 'Session Memory Fallback';
 
-  const normalizedDraftName = draftName.trim();
-  const willReplaceExisting =
-    Boolean(normalizedDraftName) &&
-    variables.some((v) => v.name === normalizedDraftName) &&
-    normalizedDraftName !== editingOriginalName;
+  const configuredCount = entries.filter((e) => e.configured).length;
 
   return (
     <div className="flex-1 flex flex-col h-full bg-[#07090e] overflow-hidden">
@@ -213,196 +217,208 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
             </button>
             <div className="h-4 w-px bg-white/[0.08] shrink-0" />
             <div className="min-w-0">
-              <h1 className="text-sm font-semibold text-white truncate">Variables</h1>
+              <h1 className="text-sm font-semibold text-white truncate">API Keys & Variables</h1>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => openAddModal()}
-            className="min-h-[44px] px-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Variable</span>
-          </button>
+          <div className="px-2.5 py-1.5 rounded-lg bg-[#0b101b] border border-white/[0.08] text-[11px] font-mono tabular-nums text-slate-300 shrink-0">
+            {configuredCount}/{entries.length} configured
+          </div>
         </div>
       </header>
 
       {/* Main Content */}
       <div className="flex-1 overflow-y-auto scrollbar-none p-3 sm:p-5 pb-safe pl-safe pr-safe">
         <div className="max-w-3xl mx-auto space-y-4 pb-10">
-          {/* Local Security & Gemini Status Summary */}
+          {/* Storage Mode & Model Rule Banner */}
           <div className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08] space-y-2.5">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2 min-w-0">
-                <div className="w-8 h-8 rounded-lg bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-center text-emerald-400 shrink-0">
-                  <Lock className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-white truncate">{storageLabel}</div>
-                  <div className="text-[11px] text-slate-400">
-                    Saved locally on this device only — never synced to GitHub, Render, or cloud databases.
-                  </div>
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-center text-emerald-400 shrink-0">
+                <Lock className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-white truncate">{storageLabel}</div>
+                <div className="text-[11px] text-slate-400 leading-relaxed">
+                  API keys stay exclusively on your device and are sent directly from your browser or phone to the selected provider.
                 </div>
               </div>
             </div>
 
-            <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2 text-[11px]">
-              <span className="text-slate-400 font-mono">GEMINI_API_KEY</span>
-              <span
-                className={`inline-flex items-center gap-1.5 font-medium ${
-                  hasGeminiKey ? 'text-emerald-400' : 'text-amber-300'
-                }`}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    hasGeminiKey ? 'bg-emerald-400' : 'bg-amber-400'
-                  }`}
-                />
-                {hasGeminiKey ? 'Configured on device' : 'Not set'}
+            <div className="pt-2 border-t border-white/[0.06] flex items-start gap-2 text-[11px] text-slate-400">
+              <Info className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
+              <span>
+                Only provider API keys are configured here. Choose your Gemini chat, voice TTS, and live models inside <span className="text-slate-200 font-medium">Settings</span>.
               </span>
             </div>
           </div>
 
-          {/* Search Input & Counter */}
-          <div className="flex items-center gap-2.5">
-            <div className="relative flex-1 min-w-0">
-              <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search saved variable names..."
-                aria-label="Search saved variables"
-                className="w-full min-h-[44px] pl-10 pr-10 py-2 rounded-xl bg-[#0b101b] border border-white/[0.09] text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/60"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="Clear search"
-                  className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[38px] min-h-[38px] flex items-center justify-center text-slate-400 hover:text-white rounded-lg cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-
-            <div className="px-3 py-2.5 rounded-xl bg-[#0b101b] border border-white/[0.08] text-[11px] font-mono tabular-nums text-slate-400 shrink-0 whitespace-nowrap">
-              {filteredVariables.length}
-              {searchQuery ? ` / ${variables.length}` : ''} {variables.length === 1 ? 'var' : 'vars'}
-            </div>
-          </div>
-
-          {/* Variable List */}
+          {/* Predefined API Key Cards */}
           {loading ? (
             <div className="py-12 text-center text-xs text-slate-400">
-              Loading device variables…
-            </div>
-          ) : variables.length === 0 ? (
-            <div className="p-6 rounded-2xl bg-[#0b101b] border border-white/[0.08] text-center space-y-3">
-              <div className="w-11 h-11 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 flex items-center justify-center mx-auto">
-                <KeyRound className="w-5 h-5" />
-              </div>
-              <div className="space-y-1">
-                <h2 className="text-sm font-semibold text-white">No variables saved yet</h2>
-                <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-                  Add your <span className="font-mono text-slate-200">GEMINI_API_KEY</span> or other environment variables here to power JEXA directly from your device.
-                </p>
-              </div>
-              <div className="flex items-center justify-center gap-2 pt-1 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => openAddModal('GEMINI_API_KEY')}
-                  className="min-h-[44px] px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer whitespace-nowrap"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Add GEMINI_API_KEY</span>
-                </button>
-              </div>
-            </div>
-          ) : filteredVariables.length === 0 ? (
-            <div className="p-6 rounded-2xl bg-[#0b101b] border border-white/[0.08] text-center space-y-2">
-              <p className="text-xs text-slate-400">
-                No variables match "<span className="font-mono text-slate-200">{searchQuery}</span>".
-              </p>
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="min-h-[44px] px-3 text-xs font-medium text-emerald-400 hover:text-emerald-300 cursor-pointer"
-              >
-                Clear search
-              </button>
+              Loading device API keys…
             </div>
           ) : (
-            <div className="space-y-2.5">
-              {filteredVariables.map((item) => {
-                const isRevealed = revealedKeys.has(item.name);
+            <div className="space-y-3">
+              {entries.map((item) => {
+                const isRevealed = revealedKeys.has(item.key);
+                const isTesting = item.status === 'testing';
+                const badge = STATUS_BADGE_MAP[item.status] || STATUS_BADGE_MAP.not_configured;
+
                 return (
                   <div
-                    key={item.name}
-                    className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08] hover:border-white/[0.14] transition-colors space-y-2.5"
+                    key={item.key}
+                    className="p-4 rounded-xl bg-[#0b101b] border border-white/[0.08] hover:border-white/[0.14] transition-colors space-y-3"
                   >
-                    <div className="flex items-start justify-between gap-2">
+                    {/* Top Row: Friendly Name + Status */}
+                    <div className="flex items-start justify-between gap-3 flex-wrap">
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <KeyRound className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                          <span className="font-mono text-xs sm:text-sm font-semibold text-white truncate">
-                            {item.name}
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <KeyRound className="w-4 h-4 text-emerald-400 shrink-0" />
+                          <h2 className="text-sm font-semibold text-white">
+                            {item.friendlyName}
+                          </h2>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                              item.required
+                                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                                : 'bg-white/[0.04] border-white/[0.08] text-slate-400'
+                            }`}
+                          >
+                            {item.required ? 'Required' : 'Optional'}
                           </span>
-                          {item.name === 'GEMINI_API_KEY' && (
-                            <span className="text-[10px] font-medium text-emerald-400 shrink-0">
-                              · Active AI Key
-                            </span>
-                          )}
                         </div>
 
-                        <div className="pl-5.5">
-                          {isRevealed ? (
-                            <div className="font-mono text-xs text-emerald-300 break-all bg-black/40 border border-white/[0.07] rounded-lg px-2.5 py-2 select-all">
-                              {item.value}
-                            </div>
-                          ) : (
-                            <div className="font-mono text-xs text-slate-400 flex items-center gap-2">
-                              <span tracking-widest="true">••••••••••••</span>
-                              <span className="text-[10px] text-slate-500 tabular-nums">
-                                · {item.value.length} chars
-                              </span>
-                            </div>
-                          )}
+                        <div className="text-[11px] font-mono text-slate-400">
+                          {item.key}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => toggleRevealKey(item.name)}
-                          aria-label={isRevealed ? `Hide value for ${item.name}` : `Reveal value for ${item.name}`}
-                          title={isRevealed ? 'Hide value' : 'Reveal value'}
-                          className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.06] transition-colors active:scale-95 cursor-pointer"
-                        >
-                          {isRevealed ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                        </button>
+                      <div
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium shrink-0 ${badge.className}`}
+                      >
+                        {isTesting ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : item.status === 'verified' ? (
+                          <CheckCircle2 className="w-3 h-3" />
+                        ) : item.status === 'invalid' ? (
+                          <XCircle className="w-3 h-3" />
+                        ) : (
+                          <span className={`w-1.5 h-1.5 rounded-full ${badge.dotClass}`} />
+                        )}
+                        <span>{badge.label}</span>
+                      </div>
+                    </div>
+
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      {item.description}
+                    </p>
+
+                    {/* Value Box (when configured) */}
+                    {item.configured ? (
+                      <div className="p-2.5 rounded-lg bg-black/40 border border-white/[0.07] space-y-1">
+                        {isRevealed ? (
+                          <div className="font-mono text-xs text-emerald-300 break-all select-all">
+                            {item.value}
+                          </div>
+                        ) : (
+                          <div className="font-mono text-xs text-slate-400 flex items-center gap-2">
+                            <span className="tracking-widest">••••••••••••</span>
+                            <span className="text-[10px] text-slate-500 tabular-nums">
+                              · {item.value.length} chars
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="px-3 py-2 rounded-lg bg-black/25 border border-dashed border-white/[0.08] text-[11px] text-slate-500">
+                        No key saved on this device yet. {item.docsHint}
+                      </div>
+                    )}
+
+                    {/* Last Test Error (if invalid) */}
+                    {item.status === 'invalid' && item.lastError && (
+                      <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-300 flex items-start gap-2">
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                        <span>{item.lastError}</span>
+                      </div>
+                    )}
+
+                    {/* Action Row */}
+                    <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+                      <div className="text-[10px] text-slate-500">
+                        {item.lastTestedAt && item.status !== 'not_configured'
+                          ? `Last checked ${new Date(item.lastTestedAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}`
+                          : item.configured
+                          ? 'Saved locally'
+                          : 'Click Edit to paste key'}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {item.configured && (
+                          <button
+                            type="button"
+                            onClick={() => toggleRevealKey(item.key)}
+                            aria-label={
+                              isRevealed
+                                ? `Hide value for ${item.friendlyName}`
+                                : `Reveal value for ${item.friendlyName}`
+                            }
+                            className="min-h-[38px] px-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-[11px] font-medium text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            {isRevealed ? (
+                              <>
+                                <EyeOff className="w-3.5 h-3.5" />
+                                <span>Hide</span>
+                              </>
+                            ) : (
+                              <>
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Reveal</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+
+                        {item.configured && item.supportsTest && (
+                          <button
+                            type="button"
+                            disabled={isTesting}
+                            onClick={() => void handleTestKey(item)}
+                            className="min-h-[38px] px-2.5 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/25 text-[11px] font-medium text-cyan-300 flex items-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            {isTesting ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <FlaskConical className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isTesting ? 'Testing…' : 'Test'}</span>
+                          </button>
+                        )}
 
                         <button
                           type="button"
                           onClick={() => openEditModal(item)}
-                          aria-label={`Edit ${item.name}`}
-                          title="Edit / Replace"
-                          className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-400 hover:text-cyan-300 hover:bg-white/[0.06] transition-colors active:scale-95 cursor-pointer"
+                          className="min-h-[38px] px-3 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1.5 transition-colors cursor-pointer"
                         >
-                          <Pencil className="w-4 h-4" />
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>Edit</span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTargetName(item.name)}
-                          aria-label={`Delete ${item.name}`}
-                          title="Delete"
-                          className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors active:scale-95 cursor-pointer"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {item.configured && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(item)}
+                            aria-label={`Delete ${item.friendlyName}`}
+                            title="Delete key"
+                            className="min-h-[38px] px-2.5 rounded-lg bg-white/[0.03] hover:bg-rose-500/15 border border-white/[0.08] hover:border-rose-500/30 text-[11px] font-medium text-slate-400 hover:text-rose-300 flex items-center gap-1 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">Delete</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -413,12 +429,12 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
         </div>
       </div>
 
-      {/* Add / Edit Variable Modal */}
-      {editorOpen && (
+      {/* Edit Predefined API Key Modal (Value-only, no variable name input) */}
+      {editingEntry && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm pt-safe pb-safe pl-safe pr-safe"
           onClick={() => {
-            setEditorOpen(false);
+            setEditingEntry(null);
             setDraftValue('');
           }}
         >
@@ -426,17 +442,17 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
             className="w-full max-w-md bg-[#0d121f] border border-white/[0.1] rounded-2xl shadow-2xl p-5 space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                <h2 className="text-sm font-semibold text-white">
-                  {editingOriginalName ? 'Edit Variable' : 'Add Variable'}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                <h2 className="text-sm font-semibold text-white truncate">
+                  {editingEntry.friendlyName}
                 </h2>
               </div>
               <button
                 type="button"
                 onClick={() => {
-                  setEditorOpen(false);
+                  setEditingEntry(null);
                   setDraftValue('');
                 }}
                 aria-label="Close modal"
@@ -446,52 +462,18 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
               </button>
             </div>
 
-            <form onSubmit={handleSaveVariable} className="space-y-3.5">
-              {/* Quick Name Suggestions when adding */}
-              {!editingOriginalName && (
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium text-slate-400">Common names</div>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {SUGGESTED_VARIABLE_NAMES.map((suggested) => (
-                      <button
-                        key={suggested}
-                        type="button"
-                        onClick={() => setDraftName(suggested)}
-                        className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-mono transition-colors cursor-pointer ${
-                          draftName.trim() === suggested
-                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                            : 'bg-white/[0.03] border-white/[0.08] text-slate-300 hover:bg-white/[0.07]'
-                        }`}
-                      >
-                        {suggested}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
+            <div className="px-3 py-2 rounded-xl bg-black/35 border border-white/[0.07] flex items-center justify-between gap-2">
+              <span className="font-mono text-xs text-slate-200">{editingEntry.key}</span>
+              <span className="text-[10px] text-slate-400">
+                {editingEntry.required ? 'Required' : 'Optional'}
+              </span>
+            </div>
 
-              <div className="space-y-1">
-                <label htmlFor="jexa-var-name" className="block text-[11px] font-medium text-slate-300">
-                  Variable Name
-                </label>
-                <input
-                  id="jexa-var-name"
-                  type="text"
-                  autoComplete="off"
-                  autoCapitalize="characters"
-                  spellCheck={false}
-                  autoFocus={!editingOriginalName}
-                  value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
-                  placeholder="GEMINI_API_KEY"
-                  className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-black/50 border border-white/[0.1] text-xs font-mono text-white placeholder-slate-600 focus:outline-none focus:border-emerald-500"
-                />
-              </div>
-
+            <form onSubmit={handleSaveValue} className="space-y-3.5">
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <label htmlFor="jexa-var-value" className="block text-[11px] font-medium text-slate-300">
-                    Value
+                    API Key Value
                   </label>
                   <button
                     type="button"
@@ -508,10 +490,10 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                     rows={3}
                     autoComplete="off"
                     spellCheck={false}
-                    autoFocus={Boolean(editingOriginalName)}
+                    autoFocus
                     value={draftValue}
                     onChange={(e) => setDraftValue(e.target.value)}
-                    placeholder="Paste value here..."
+                    placeholder={editingEntry.placeholder}
                     className="w-full px-3 py-2.5 rounded-xl bg-black/50 border border-white/[0.1] text-xs font-mono text-white placeholder-slate-600 focus:outline-none focus:border-emerald-500 resize-y"
                   />
                 ) : (
@@ -519,21 +501,16 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                     id="jexa-var-value"
                     type="password"
                     autoComplete="new-password"
-                    autoFocus={Boolean(editingOriginalName)}
+                    autoFocus
                     value={draftValue}
                     onChange={(e) => setDraftValue(e.target.value)}
-                    placeholder="Enter secret or configuration value..."
+                    placeholder={editingEntry.placeholder}
                     className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-black/50 border border-white/[0.1] text-xs font-mono text-white placeholder-slate-600 focus:outline-none focus:border-emerald-500"
                   />
                 )}
               </div>
 
-              {willReplaceExisting && (
-                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200 flex items-center gap-2">
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  <span>A variable with this name already exists. Saving will replace its value.</span>
-                </div>
-              )}
+              <p className="text-[11px] text-slate-400">{editingEntry.docsHint}</p>
 
               {formError && (
                 <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-300">
@@ -545,7 +522,7 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                 <button
                   type="button"
                   onClick={() => {
-                    setEditorOpen(false);
+                    setEditingEntry(null);
                     setDraftValue('');
                   }}
                   className="min-h-[44px] px-3.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] text-xs font-medium text-slate-300 cursor-pointer whitespace-nowrap"
@@ -558,7 +535,7 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                   className="min-h-[44px] px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                 >
                   <Check className="w-4 h-4" />
-                  <span>{saving ? 'Saving…' : 'Save Variable'}</span>
+                  <span>{saving ? 'Saving…' : 'Save Locally'}</span>
                 </button>
               </div>
             </form>
@@ -567,10 +544,10 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
       )}
 
       {/* Delete Confirmation Modal */}
-      {deleteTargetName && (
+      {deleteTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm pt-safe pb-safe pl-safe pr-safe"
-          onClick={() => setDeleteTargetName(null)}
+          onClick={() => setDeleteTarget(null)}
         >
           <div
             className="w-full max-w-sm bg-[#0d121f] border border-white/[0.1] rounded-2xl shadow-2xl p-5 space-y-4"
@@ -581,21 +558,21 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                 <AlertTriangle className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-sm font-semibold text-white">Delete variable?</h3>
+                <h3 className="text-sm font-semibold text-white">Delete {deleteTarget.friendlyName}?</h3>
                 <p className="text-[11px] text-slate-400">
-                  This removes the variable from local device storage.
+                  Removes this key from device storage. You can re-add it anytime.
                 </p>
               </div>
             </div>
 
             <div className="p-2.5 rounded-xl bg-black/40 border border-white/[0.06] text-xs font-mono text-slate-200 truncate">
-              {deleteTargetName}
+              {deleteTarget.key}
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setDeleteTargetName(null)}
+                onClick={() => setDeleteTarget(null)}
                 className="min-h-[44px] px-3.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] text-xs font-medium text-slate-300 cursor-pointer"
               >
                 Cancel
@@ -606,7 +583,7 @@ export const VariablesPanel: React.FC<VariablesPanelProps> = ({ onBack }) => {
                 onClick={handleConfirmDelete}
                 className="min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
               >
-                {deleting ? 'Deleting…' : 'Delete'}
+                {deleting ? 'Deleting…' : 'Delete Key'}
               </button>
             </div>
           </div>

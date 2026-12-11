@@ -154,6 +154,16 @@ export function useLiveVoice({
   }, [conversationId]);
 
   useEffect(() => {
+    void localChatDb.getSetting<string>(LIVE_SAVE_MODE_KEY).then((stored) => {
+      if (stored === 'temporary' || stored === 'save') {
+        safeStorage.setItem(LIVE_SAVE_MODE_KEY, stored);
+        saveModeRef.current = stored;
+        setSaveModeState(stored);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
     saveModeRef.current = saveMode;
     setDebugStats((prev) => ({ ...prev, saveMode }));
   }, [saveMode]);
@@ -169,6 +179,7 @@ export function useLiveVoice({
 
   const setSaveMode = useCallback((mode: LiveSaveMode) => {
     safeStorage.setItem(LIVE_SAVE_MODE_KEY, mode);
+    void localChatDb.setSetting(LIVE_SAVE_MODE_KEY, mode);
     saveModeRef.current = mode;
     setSaveModeState(mode);
   }, []);

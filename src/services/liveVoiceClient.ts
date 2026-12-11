@@ -3,11 +3,11 @@ import { validateModelForRole } from '../../shared/types/provider';
 import { LocalConfigManager } from '../../shared/config/local-config';
 import { assembleConversationContext } from '../../ai/brain/context-handler';
 import { resolveGeminiPrebuiltVoiceName } from '../utils/pcmAudio';
-import { getAccessToken, getBackendOrigin, hasConfiguredBackend } from './api.client';
+import { LocalErrorLog } from './localErrorLog';
 import { LocalUsageTracker } from './localUsageTracker';
 import { initVariablesStorage } from './variablesStorage';
 
-export type LiveTransportMode = 'backend_ws' | 'direct_gemini';
+export type LiveTransportMode = 'direct_gemini';
 
 export interface LiveSessionStartOptions {
   conversationId?: string | null;
@@ -43,26 +43,6 @@ export interface LiveClientCallbacks {
   onGoAway?: (timeLeft?: string) => void;
   onError?: (err: LiveClientError) => void;
   onClose?: (detail?: { code?: number; reason?: string; unexpected: boolean }) => void;
-}
-
-export function resolveLiveWebSocketUrl(token?: string | null): string {
-  const configuredOrigin = getBackendOrigin();
-  let wsBase = '';
-
-  if (configuredOrigin) {
-    wsBase = configuredOrigin.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
-  } else if (typeof window !== 'undefined' && window.location) {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    wsBase = `${proto}//${window.location.host}`;
-  } else {
-    wsBase = 'ws://localhost:3000';
-  }
-
-  const baseUrl = `${wsBase.replace(/\/+$/, '')}/api/live`;
-  if (token && token.trim()) {
-    return `${baseUrl}?token=${encodeURIComponent(token.trim())}`;
-  }
-  return baseUrl;
 }
 
 export function buildDirectLiveConnectConfig(options: LiveSessionStartOptions): {
@@ -200,7 +180,7 @@ export function extractLiveServerEvents(serverMsg: LiveServerMessage): Extracted
   return result;
 }
 
-function mapDirectLiveError(err: any, model: string): LiveClientError {
+export function mapDirectLiveError(err: any, model: string): LiveClientError {
   const raw = String(err?.message || err || '');
   const status = Number(err?.status || err?.statusCode || 0);
 
@@ -247,9 +227,8 @@ function mapDirectLiveError(err: any, model: string): LiveClientError {
 
 export class GeminiLiveClient {
   private callbacks: LiveClientCallbacks;
-  private ws: WebSocket | null = null;
   private directSession: any = null;
-  private transport: LiveTransportMode = 'direct_gemini';
+  private readonly transport: LiveTransportMode = 'direct_gemini';
   private model = '';
   private manuallyClosed = false;
   private readySignaled = false;
@@ -285,176 +264,7 @@ export class GeminiLiveClient {
     }
     this.model = liveCheck.cleaned;
 
-    // Prefer backend WebSocket bridge when a backend server is explicitly configured or active,
-    // except if backend is unreachable/unconfigured on standalone devices where direct Gemini Live works.
-    if (hasConfiguredBackend()) {
-      this.transport = 'backend_ws';
-      await this.connectViaBackendWebSocket(options);
-      return;
-    }
-
-    this.transport = 'direct_gemini';
     await this.connectDirectGeminiLive(options);
-  }
-
-  private async connectViaBackendWebSocket(options: LiveSessionStartOptions): Promise<void> {
-    this.callbacks.onConnecting?.({ model: this.model, transport: 'backend_ws' });
-    const token = await getAccessToken();
-    const wsUrl = resolveLiveWebSocketUrl(token);
-
-    return new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const ws = new WebSocket(wsUrl);
-      this.ws = ws;
-
-      const connectTimeout = setTimeout(() => {
-        if (!settled && !this.readySignaled) {
-          settled = true;
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-          const err: LiveClientError = {
-            code: 'LIVE_CONNECT_TIMEOUT',
-            statusCode: 504,
-            message: 'Live voice connection timed out.',
-            recoverable: true,
-          };
-          this.callbacks.onError?.(err);
-          reject(new Error(err.message));
-        }
-      }, 15000);
-
-      ws.onopen = () => {
-        if (this.manuallyClosed) {
-          clearTimeout(connectTimeout);
-          ws.close();
-          return;
-        }
-        ws.send(
-          JSON.stringify({
-            type: 'start',
-            conversationId: options.conversationId || undefined,
-            history: options.history,
-            personaId: options.personaId,
-            voiceId: options.voiceId,
-            model: this.model,
-            userContext: options.userContext,
-          })
-        );
-      };
-
-      ws.onmessage = (event) => {
-        let msg: any;
-        try {
-          msg = JSON.parse(String(event.data));
-        } catch {
-          return;
-        }
-
-        if (msg.type === 'status') {
-          if (msg.status === 'ready') {
-            clearTimeout(connectTimeout);
-            this.readySignaled = true;
-            this.callbacks.onReady?.({
-              model: msg.model || this.model,
-              transport: 'backend_ws',
-              latencyMs: msg.latencyMs || Date.now() - this.startedAt,
-            });
-            if (!settled) {
-              settled = true;
-              resolve();
-            }
-          } else if (msg.status === 'closed') {
-            this.callbacks.onClose?.({ reason: msg.detail, unexpected: !this.manuallyClosed });
-          }
-          return;
-        }
-
-        if (msg.type === 'audio' && msg.data) {
-          this.callbacks.onAudioChunk?.(msg.data, msg.mimeType || 'audio/pcm;rate=24000');
-          return;
-        }
-
-        if (msg.type === 'input_transcription' && typeof msg.text === 'string') {
-          this.callbacks.onInputTranscription?.(msg.text, Boolean(msg.finished));
-          return;
-        }
-
-        if (msg.type === 'output_transcription' && typeof msg.text === 'string') {
-          this.callbacks.onOutputTranscription?.(msg.text, Boolean(msg.finished));
-          return;
-        }
-
-        if (msg.type === 'interrupted') {
-          this.callbacks.onInterrupted?.();
-          return;
-        }
-
-        if (msg.type === 'turn_complete') {
-          this.callbacks.onTurnComplete?.(msg.usageMetadata);
-          return;
-        }
-
-        if (msg.type === 'usage' && msg.usageMetadata) {
-          this.callbacks.onUsage?.(msg.usageMetadata);
-          return;
-        }
-
-        if (msg.type === 'go_away') {
-          this.callbacks.onGoAway?.(msg.timeLeft);
-          return;
-        }
-
-        if (msg.type === 'error') {
-          clearTimeout(connectTimeout);
-          const status = Number(msg.statusCode) || 502;
-          const recoverable = status !== 400 && status !== 401 && status !== 403 && status !== 404 && status !== 429;
-          const err: LiveClientError = {
-            code: msg.code || 'LIVE_ERROR',
-            statusCode: status,
-            message: msg.message || 'Live voice error.',
-            recoverable,
-          };
-          this.callbacks.onError?.(err);
-          if (!settled) {
-            settled = true;
-            reject(new Error(err.message));
-          }
-        }
-      };
-
-      ws.onerror = () => {
-        if (this.manuallyClosed) return;
-        clearTimeout(connectTimeout);
-        const err: LiveClientError = {
-          code: 'WS_NETWORK_ERROR',
-          statusCode: 0,
-          message: 'Live voice WebSocket connection failed.',
-          recoverable: true,
-        };
-        this.callbacks.onError?.(err);
-        if (!settled) {
-          settled = true;
-          reject(new Error(err.message));
-        }
-      };
-
-      ws.onclose = (ev) => {
-        clearTimeout(connectTimeout);
-        this.ws = null;
-        if (!settled && !this.readySignaled && !this.manuallyClosed) {
-          settled = true;
-          reject(new Error(ev.reason || 'Live WebSocket closed before session became ready.'));
-        }
-        this.callbacks.onClose?.({
-          code: ev.code,
-          reason: ev.reason,
-          unexpected: !this.manuallyClosed,
-        });
-      };
-    });
   }
 
   private async connectDirectGeminiLive(options: LiveSessionStartOptions): Promise<void> {
@@ -561,6 +371,13 @@ export class GeminiLiveClient {
           onerror: (errEvent: any) => {
             if (this.manuallyClosed) return;
             const mapped = mapDirectLiveError(errEvent?.error || errEvent, targetModel);
+            LocalErrorLog.record({
+              source: 'live_voice',
+              model: targetModel,
+              code: mapped.code,
+              statusCode: mapped.statusCode,
+              message: mapped.message,
+            });
             LocalUsageTracker.recordAICall({
               provider: 'gemini',
               model: targetModel,
@@ -605,6 +422,13 @@ export class GeminiLiveClient {
       }
     } catch (err: any) {
       const mapped = mapDirectLiveError(err, targetModel);
+      LocalErrorLog.record({
+        source: 'live_voice',
+        model: targetModel,
+        code: mapped.code,
+        statusCode: mapped.statusCode,
+        message: mapped.message,
+      });
       LocalUsageTracker.recordAICall({
         provider: 'gemini',
         model: targetModel,
@@ -624,13 +448,6 @@ export class GeminiLiveClient {
   public sendAudioChunk(base64Pcm16: string, mimeType = 'audio/pcm;rate=16000'): void {
     if (this.manuallyClosed || !base64Pcm16) return;
 
-    if (this.transport === 'backend_ws') {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'audio', data: base64Pcm16, mimeType }));
-      }
-      return;
-    }
-
     if (this.directSession) {
       try {
         this.directSession.sendRealtimeInput({
@@ -648,13 +465,6 @@ export class GeminiLiveClient {
   public sendAudioStreamEnd(): void {
     if (this.manuallyClosed) return;
 
-    if (this.transport === 'backend_ws') {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'audio_end' }));
-      }
-      return;
-    }
-
     if (this.directSession) {
       try {
         this.directSession.sendRealtimeInput({ audioStreamEnd: true });
@@ -666,29 +476,11 @@ export class GeminiLiveClient {
 
   public sendInterrupt(): void {
     if (this.manuallyClosed) return;
-    if (this.transport === 'backend_ws') {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'interrupt' }));
-      }
-      return;
-    }
     this.sendAudioStreamEnd();
   }
 
   public close(): void {
     this.manuallyClosed = true;
-
-    if (this.ws) {
-      try {
-        if (this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ type: 'stop' }));
-        }
-        this.ws.close(1000, 'Client ended Live session');
-      } catch {
-        // ignore
-      }
-      this.ws = null;
-    }
 
     if (this.directSession) {
       try {

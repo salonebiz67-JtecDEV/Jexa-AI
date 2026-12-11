@@ -44,7 +44,7 @@ import {
   validateModelForRole,
   ProviderHealthStatus,
 } from '../../../shared/types';
-import { ApiClient, ProviderTestResult, hasConfiguredBackend } from '../../services/api.client';
+import { ApiClient, ProviderTestResult } from '../../services/api.client';
 import { AudioPlayer } from '../../services/audioPlayer';
 import { LiveVoiceDebugStats } from '../../hooks/useLiveVoice';
 import {
@@ -116,7 +116,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   };
   const { isInstallable, isInstalled, install } = usePWAInstall();
   const nativeMode = isNative();
-  const backendConfigured = hasConfiguredBackend();
 
   useEffect(() => {
     if (isOpen) {
@@ -723,7 +722,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   <span>API Key &amp; Variable Configuration</span>
                 </div>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  Manage your GEMINI_API_KEY and backend service variables securely on this device.
+                  Manage your Gemini and Tavily API keys securely on this device.
                 </p>
                 {onOpenVariables && (
                   <button
@@ -752,7 +751,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   <span>Tools &amp; Telemetry Dashboard</span>
                 </div>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  Inspect verified token accounting, tool execution logs, and system security status.
+                  Inspect verified token accounting, client tool execution logs, and diagnostics.
                 </p>
                 {onOpenTools && (
                   <button

@@ -1,4 +1,5 @@
 import { safeStorage } from './storage';
+import { localChatDb } from './localChatDb';
 
 export type LocalUsagePurpose =
   | 'chat'
@@ -105,11 +106,34 @@ export class LocalUsageTracker {
   private static readonly startedAt = new Date(LocalUsageTracker.startedAtMs).toISOString();
   private static entries: LocalUsageEntry[] = loadPersistedEntries();
 
-  private static persist(): void {
+  public static hydrateEntries(entries: LocalUsageEntry[]): void {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    const byId = new Map<string, LocalUsageEntry>();
+    for (const item of entries) {
+      if (item?.id) byId.set(item.id, item);
+    }
+    for (const item of this.entries) {
+      if (item?.id) byId.set(item.id, item);
+    }
+    this.entries = Array.from(byId.values())
+      .sort((a, b) => a.timestampMs - b.timestampMs)
+      .slice(-MAX_LOCAL_ENTRIES);
+  }
+
+  public static getEntries(): LocalUsageEntry[] {
+    return [...this.entries];
+  }
+
+  private static persist(latestEntry?: LocalUsageEntry): void {
     try {
       safeStorage.setItem(LOCAL_USAGE_STORAGE_KEY, JSON.stringify(this.entries.slice(-MAX_LOCAL_ENTRIES)));
     } catch {
       // Ignore storage quota errors
+    }
+    if (latestEntry) {
+      void localChatDb.appendUsageLog(latestEntry, MAX_LOCAL_ENTRIES).catch(() => {
+        // Ignore IndexedDB quota errors
+      });
     }
   }
 
@@ -120,6 +144,9 @@ export class LocalUsageTracker {
     } catch {
       // Ignore
     }
+    void localChatDb.clearUsageLogs().catch(() => {
+      // Ignore
+    });
   }
 
   public static recordAICall(params: RecordLocalAICallParams): void {
@@ -211,7 +238,7 @@ export class LocalUsageTracker {
       if (this.entries.length > MAX_LOCAL_ENTRIES) {
         this.entries = this.entries.slice(-MAX_LOCAL_ENTRIES);
       }
-      this.persist();
+      this.persist(entry);
     } catch {
       // Never break local chat flow
     }
@@ -268,6 +295,9 @@ export class LocalUsageTracker {
     let overallEstimated = 0;
     let overallUnknown = 0;
     let total429s = 0;
+    let toolExecutionsCount = 0;
+    let todayTavilyCredits = 0;
+    let totalTavilyCredits = 0;
 
     const byPurpose: Record<string, any> = {};
     const byProvider: Record<string, any> = {};
@@ -350,10 +380,96 @@ export class LocalUsageTracker {
       errorDetails: e.errorDetails,
     });
 
+    const ensureMessageGroup = (entry: LocalUsageEntry) => {
+      if (!entry.messageId) return null;
+      let grp = messageGroupMap.get(entry.messageId);
+      if (!grp) {
+        grp = {
+          messageId: entry.messageId,
+          startedAtMs: entry.timestampMs,
+          lastCallAtMs: entry.timestampMs,
+          totalDurationMs: 0,
+          apiCallsCount: 0,
+          toolExecutionsCount: 0,
+          succeededCalls: 0,
+          failedCalls: 0,
+          rateLimitedCalls: 0,
+          hasFailover: false,
+          hasRetry: false,
+          modelsUsed: [],
+          verifiedTokens: { prompt: 0, completion: 0, total: 0 },
+          estimatedTokens: { prompt: 0, completion: 0, total: 0 },
+          unknownCallsCount: 0,
+          calls: [],
+          tools: [],
+        };
+        messageGroupMap.set(entry.messageId, grp);
+      }
+      grp.startedAtMs = Math.min(grp.startedAtMs, entry.timestampMs);
+      grp.lastCallAtMs = Math.max(grp.lastCallAtMs, entry.timestampMs);
+      return grp;
+    };
+
+    const apiEntries: LocalUsageEntry[] = [];
+
     for (const entry of this.entries) {
       const isRateLimited = entry.status === 'rate_limited';
       const isFailed = entry.status === 'error' || isRateLimited;
       const isSucceeded = entry.status === 'ok';
+
+      if (!byPurpose[entry.purpose]) {
+        byPurpose[entry.purpose] = {
+          requests: 0,
+          succeeded: 0,
+          failed: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          estimatedTokens: 0,
+          unknownRequests: 0,
+          errors: 0,
+        };
+      }
+
+      if (entry.purpose === 'tool_execution') {
+        toolExecutionsCount++;
+        byPurpose[entry.purpose].requests++;
+        if (isSucceeded) byPurpose[entry.purpose].succeeded++;
+        if (isFailed) {
+          byPurpose[entry.purpose].failed++;
+          byPurpose[entry.purpose].errors++;
+        }
+        const grp = ensureMessageGroup(entry);
+        if (grp) {
+          grp.toolExecutionsCount++;
+          grp.tools.push(toView(entry));
+        }
+        continue;
+      }
+
+      if (entry.purpose === 'tavily_search') {
+        byPurpose[entry.purpose].requests++;
+        if (isSucceeded) {
+          byPurpose[entry.purpose].succeeded++;
+          totalTavilyCredits++;
+          if (entry.timestampMs >= startOfTodayMs) {
+            todayTavilyCredits++;
+          }
+        }
+        if (isFailed) {
+          byPurpose[entry.purpose].failed++;
+          byPurpose[entry.purpose].errors++;
+        }
+        const grp = ensureMessageGroup(entry);
+        if (grp) {
+          grp.toolExecutionsCount++;
+          grp.tools.push(toView(entry));
+        }
+        continue;
+      }
+
+      apiEntries.push(entry);
+
       const isVerified = entry.usageStatus === 'VERIFIED';
       const isEstimated = entry.usageStatus === 'ESTIMATED';
       const isUnknown = entry.usageStatus === 'UNKNOWN';
@@ -378,19 +494,6 @@ export class LocalUsageTracker {
         if (isFailed) unknownFailedReqs++;
       }
 
-      if (!byPurpose[entry.purpose]) {
-        byPurpose[entry.purpose] = {
-          requests: 0,
-          succeeded: 0,
-          failed: 0,
-          promptTokens: 0,
-          completionTokens: 0,
-          totalTokens: 0,
-          estimatedTokens: 0,
-          unknownRequests: 0,
-          errors: 0,
-        };
-      }
       byPurpose[entry.purpose].requests++;
       if (isSucceeded) byPurpose[entry.purpose].succeeded++;
       if (isFailed) {
@@ -407,32 +510,8 @@ export class LocalUsageTracker {
         byPurpose[entry.purpose].unknownRequests++;
       }
 
-      if (entry.messageId) {
-        let grp = messageGroupMap.get(entry.messageId);
-        if (!grp) {
-          grp = {
-            messageId: entry.messageId,
-            startedAtMs: entry.timestampMs,
-            lastCallAtMs: entry.timestampMs,
-            totalDurationMs: 0,
-            apiCallsCount: 0,
-            toolExecutionsCount: 0,
-            succeededCalls: 0,
-            failedCalls: 0,
-            rateLimitedCalls: 0,
-            hasFailover: false,
-            hasRetry: false,
-            modelsUsed: [],
-            verifiedTokens: { prompt: 0, completion: 0, total: 0 },
-            estimatedTokens: { prompt: 0, completion: 0, total: 0 },
-            unknownCallsCount: 0,
-            calls: [],
-            tools: [],
-          };
-          messageGroupMap.set(entry.messageId, grp);
-        }
-        grp.startedAtMs = Math.min(grp.startedAtMs, entry.timestampMs);
-        grp.lastCallAtMs = Math.max(grp.lastCallAtMs, entry.timestampMs);
+      const grp = ensureMessageGroup(entry);
+      if (grp) {
         grp.apiCallsCount++;
         grp.totalDurationMs += entry.durationMs;
         if (isSucceeded) grp.succeededCalls++;
@@ -592,14 +671,14 @@ export class LocalUsageTracker {
       }
     }
 
-    const expensiveCandidates = this.entries
+    const expensiveCandidates = apiEntries
       .filter((e) => e.usageStatus === 'VERIFIED' && e.totalTokens > 0)
       .sort((a, b) => b.totalTokens - a.totalTokens)
       .slice(0, 15)
       .map(toView);
 
-    const recentCalls = this.entries.slice(-50).reverse().map(toView);
-    const failedCalls = this.entries
+    const recentCalls = apiEntries.slice(-50).reverse().map(toView);
+    const failedCalls = apiEntries
       .filter((e) => e.status === 'error' || e.status === 'rate_limited')
       .slice(-50)
       .reverse()
@@ -638,7 +717,7 @@ export class LocalUsageTracker {
       },
       callsPerMessage,
       uniqueMessagesCount: messageGroups.length,
-      toolExecutionsCount: 0,
+      toolExecutionsCount,
       lastMinute: {
         requests: lastMinReqs,
         succeededRequests: lastMinSucceeded,
@@ -662,7 +741,7 @@ export class LocalUsageTracker {
         totalTokens: todayTotal,
         estimatedTokens: todayEstimated,
         unknownRequests: todayUnknown,
-        tavilyCredits: 0,
+        tavilyCredits: todayTavilyCredits,
         rateLimit429Count: today429s,
       },
       overall: {
@@ -685,7 +764,7 @@ export class LocalUsageTracker {
       mostExpensiveMessages: expensiveCandidates,
       recentCalls,
       failedCalls,
-      tavilyCreditsThisMonth: 0,
+      tavilyCreditsThisMonth: totalTavilyCredits,
       totalEntriesRecorded: this.entries.length,
     };
   }

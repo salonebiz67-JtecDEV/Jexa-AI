@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { WebSocket, WebSocketServer } from 'ws';
 import { assembleConversationContext } from '../ai/brain/context-handler';
-import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODEL, ProviderError } from '../shared/types/provider';
+import { DEFAULT_LIVE_MODEL, DEFAULT_VOICE_MODEL } from '../shared/types/provider';
 import { LocalConfigManager } from '../shared/config/local-config';
-import { UsageTracker } from '../backend/src/services/usage-tracker.service';
 import { LocalUsageTracker } from '../src/services/localUsageTracker';
 import { AudioPlayer } from '../src/services/audioPlayer';
 import { localChatDb, buildAudioCacheKey } from '../src/services/localChatDb';
+import { LocalGeminiService, LocalGeminiError } from '../src/services/localGemini.service';
 import {
   LIVE_INPUT_SAMPLE_RATE,
   LIVE_OUTPUT_SAMPLE_RATE,
@@ -25,14 +23,8 @@ import {
 import {
   buildDirectLiveConnectConfig,
   extractLiveServerEvents,
+  mapDirectLiveError,
 } from '../src/services/liveVoiceClient';
-import {
-  LiveVoiceBridge,
-  authorizeLiveWebSocketUpgrade,
-  mapLiveError,
-} from '../backend/src/services/live-voice.service';
-import { VoiceService } from '../backend/src/services/voice.service';
-import { AIProviderRegistry } from '../ai/providers/registry';
 
 // Recorded BEFORE baseline measurements prior to Priority 1 optimization:
 const BEFORE_BASELINE = {
@@ -150,14 +142,13 @@ async function runTokenEfficiencyTests() {
     { role: 'user' as const, content: 'How do I debounce a search bar in React?' },
     { role: 'assistant' as const, content: 'Use a 300ms setTimeout inside useEffect with cleanup.' },
     { role: 'user' as const, content: 'Remind me what port Vite uses in dev?' },
-    { role: 'assistant' as const, content: 'In this Express middleware setup it runs on port 3000.' },
+    { role: 'assistant' as const, content: 'In this Vite setup it runs on port 3000.' },
     { role: 'user' as const, content: 'Should buttons use cursor-pointer?' },
     { role: 'assistant' as const, content: 'Yes, add cursor-pointer on interactive buttons.' },
     { role: 'user' as const, content: 'Keep responses concise.' },
     { role: 'assistant' as const, content: 'Got it, I will keep responses concise.' },
   ];
   const followUp = 'Let us continue where we stopped on that auth database schema decision earlier.';
-  // Simulate history accidentally containing trailing duplicate current message
   const ctxWithDup = assembleConversationContext({
     currentMessage: followUp,
     history: [...longHistory, { role: 'user', content: followUp }],
@@ -198,14 +189,15 @@ async function runTokenEfficiencyTests() {
 }
 
 async function runLiveVoiceTests() {
-  console.log('\n=== 2. PRIORITY 2: TRUE GEMINI LIVE AUDIO & BRIDGE TESTS ===');
+  console.log('\n=== 2. PRIORITY 2: TRUE DIRECT GEMINI LIVE AUDIO TESTS ===');
 
-  // 2a. Verify zero SpeechRecognition / fake TTS fallback inside Live modules
+  // 2a. Verify zero SpeechRecognition / fake TTS / backend_ws fallback inside Live modules
   const hookSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/hooks/useLiveVoice.ts'), 'utf8');
   const clientSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/services/liveVoiceClient.ts'), 'utf8');
   assert(!/SpeechRecognition/i.test(hookSrc), 'useLiveVoice.ts must NOT use Web SpeechRecognition');
   assert(!/requestVoiceSynthesis|voice_tts/i.test(hookSrc), 'useLiveVoice.ts must NOT fall back to TTS loop');
   assert(!/SpeechRecognition/i.test(clientSrc), 'liveVoiceClient.ts must NOT reference SpeechRecognition');
+  assert(!/backend_ws|\/api\/live/i.test(clientSrc), 'liveVoiceClient.ts must NOT depend on backend_ws');
 
   // 2b. PCM16 resampling 48kHz -> 16kHz and roundtrip accuracy
   const sr48 = new Float32Array(480); // 10ms at 48kHz
@@ -229,7 +221,7 @@ async function runLiveVoiceTests() {
   assert.equal(resolveGeminiPrebuiltVoiceName('aura'), 'Aoede');
   assert.equal(resolveGeminiPrebuiltVoiceName('atlas'), 'Fenrir');
 
-  // 2c. Direct Live config & event parsing
+  // 2c. Direct Live config, event parsing, and honest error mapping
   const directCfg = buildDirectLiveConnectConfig({
     model: DEFAULT_LIVE_MODEL,
     voiceId: 'lyra',
@@ -262,209 +254,174 @@ async function runLiveVoiceTests() {
   assert.equal(parsedEvent.audioChunks.length, 1);
   assert.equal(parsedEvent.usageMetadata?.totalTokenCount, 165);
 
-  // 2d. Real Node HTTP + WebSocket bridge test (/api/live) with missing key honest error
-  const prevApiKey = process.env.GEMINI_API_KEY;
-  delete process.env.GEMINI_API_KEY;
-  LocalConfigManager.clearOverrides();
+  assert.equal(
+    mapDirectLiveError({ status: 429, message: 'RESOURCE_EXHAUSTED' }, DEFAULT_LIVE_MODEL).code,
+    'QUOTA_EXHAUSTED'
+  );
+  assert.equal(
+    mapDirectLiveError({ status: 401, message: 'API_KEY_INVALID' }, DEFAULT_LIVE_MODEL).code,
+    'AUTHENTICATION_ERROR'
+  );
+  assert.equal(
+    mapDirectLiveError({ status: 404, message: 'model not found' }, DEFAULT_LIVE_MODEL).code,
+    'MODEL_NOT_FOUND'
+  );
 
-  const authReject = await authorizeLiveWebSocketUpgrade({
-    url: '/api/live?token=invalid.jwt.token',
-    headers: {},
-  } as any);
-  assert.equal(authReject.allowed, false, 'Invalid Bearer token must be rejected on WS upgrade');
-  assert.equal(authReject.statusCode, 401);
-
-  const authAnon = await authorizeLiveWebSocketUpgrade({
-    url: '/api/live',
-    headers: {},
-  } as any);
-  assert.equal(authAnon.allowed, true, 'Default anonymous local Live access works when REQUIRE_AUTH_FOR_CHAT is unset');
-
-  const httpServer = http.createServer();
-  const wss = new WebSocketServer({ server: httpServer, path: '/api/live' });
-  LiveVoiceBridge.attachToWebSocketServer(wss);
-
-  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
-  const addr = httpServer.address() as any;
-  const wsUrl = `ws://127.0.0.1:${addr.port}/api/live`;
-
-  const wsMessages: any[] = [];
-  await new Promise<void>((resolve, reject) => {
-    const client = new WebSocket(wsUrl);
-    client.on('open', () => {
-      client.send(JSON.stringify({ type: 'start', model: DEFAULT_LIVE_MODEL, voiceId: 'aura' }));
-    });
-    client.on('message', (data) => {
-      wsMessages.push(JSON.parse(data.toString()));
-    });
-    client.on('close', () => resolve());
-    client.on('error', reject);
-  });
-
-  wss.close();
-  await new Promise<void>((resolve) => httpServer.close(() => resolve()));
-  if (prevApiKey) process.env.GEMINI_API_KEY = prevApiKey;
-
-  const errMsg = wsMessages.find((m) => m.type === 'error');
-  assert.ok(errMsg, 'Bridge must emit structured error when GEMINI_API_KEY is missing');
-  assert.equal(errMsg.code, 'NOT_CONFIGURED');
-  assert.equal(mapLiveError({ status: 429, message: 'RESOURCE_EXHAUSTED' }, DEFAULT_LIVE_MODEL).code, 'QUOTA_EXHAUSTED');
-
-  console.log('[Live Voice] PCM16 resampling, Live config/event parsing, WS auth & honest error bridge PASS');
+  console.log('[Live Voice] PCM16 resampling, direct Live config/event parsing & honest error mapping PASS');
 }
 
 async function runAudioCacheAndHonestVoiceErrorTests() {
   console.log('\n=== 3 & 4. PRIORITY 3 & 4: AUDIO CACHE & HONEST VOICE ERRORS ===');
 
-  LocalUsageTracker.reset();
-  UsageTracker.resetForTesting();
-  AudioPlayer.resetCacheTelemetry();
-  await localChatDb.clearAllConversations();
-
-  const conv = await localChatDb.createConversation('Voice Cache Test');
-  const msg = await localChatDb.addMessage(conv.id, {
-    role: 'assistant',
-    content: 'Hello from **Jexa**! Visit https://example.com for more.',
-    status: 'complete',
-  });
-  const cleanText = 'Hello from Jexa! Visit for more.';
-  const requestedModel = DEFAULT_VOICE_MODEL; // e.g. gemini-3.8-flash-lite-tts
-  const fallbackActualModel = 'gemini-3.8-flash-tts';
-
-  // First check -> miss
-  const miss1 = await localChatDb.getCachedAudio(msg.id, 'aura', requestedModel, cleanText);
-  assert.equal(miss1, null, 'First speaker request must be a cache miss');
-
-  // Synthesize & save keyed by requested model + storing actual fallback model
-  const fakeWavBytes = new Uint8Array(2400).fill(7);
-  const audioBlob = new Blob([fakeWavBytes], { type: 'audio/wav' });
-  await localChatDb.saveCachedAudio({
-    messageId: msg.id,
-    conversationId: conv.id,
-    voiceId: 'aura',
-    model: requestedModel,
-    actualModel: fallbackActualModel,
-    text: cleanText,
-    blob: audioBlob,
-    mimeType: 'audio/wav',
-  });
-
-  // Repeat tap using requestedModel -> MUST HIT despite backend fallback!
-  const hit1 = await localChatDb.getCachedAudio(msg.id, 'aura', requestedModel, cleanText);
-  assert.ok(hit1, 'Second tap with requested model must hit cache even when backend fell back to another TTS model');
-  assert.equal(hit1!.actualModel, fallbackActualModel);
-  assert.equal(hit1!.blob.size, 2400);
-
-  // Confirm cache hit increments AudioPlayer telemetry without recording Gemini API calls
-  const beforeUsageCount = LocalUsageTracker.getSummary().totalEntriesRecorded;
-  AudioPlayer.recordCacheHit();
-  const afterUsageCount = LocalUsageTracker.getSummary().totalEntriesRecorded;
-  assert.equal(afterUsageCount, beforeUsageCount, 'Cached playback must record 0 Gemini API calls or tokens');
-  assert.equal(AudioPlayer.getSnapshot().cacheHits, 1);
-
-  // Changing voice / model / text invalidates cleanly
-  assert.equal(await localChatDb.getCachedAudio(msg.id, 'atlas', requestedModel, cleanText), null);
-  assert.equal(await localChatDb.getCachedAudio(msg.id, 'aura', 'gemini-3.8-flash-tts', cleanText), null);
-  assert.equal(await localChatDb.getCachedAudio(msg.id, 'aura', requestedModel, 'Edited text'), null);
-
-  const statsBeforeDel = await localChatDb.getAudioCacheStats();
-  assert.equal(statsBeforeDel.entryCount, 1);
-  assert.equal(statsBeforeDel.totalBytes, 2400);
-
-  // Deleting message removes cached audio too
-  await localChatDb.deleteMessage(msg.id, conv.id);
-  const statsAfterDel = await localChatDb.getAudioCacheStats();
-  assert.equal(statsAfterDel.entryCount, 0, 'Deleting message must delete cached audio clip');
-
-  // Check honest error when VoiceService fails (no silent WAV fallback!)
-  const origGetVoice = AIProviderRegistry.getInstance().getVoiceProvider;
+  const origFetch = globalThis.fetch;
   try {
-    (AIProviderRegistry.getInstance() as any).getVoiceProvider = () => ({
-      providerType: 'gemini',
-      modelName: DEFAULT_VOICE_MODEL,
-      isConfigured: true,
-      async synthesizeSpeech() {
-        throw new ProviderError(
-          'Gemini Voice (gemini-3.8-flash-lite-tts) quota exhausted.',
-          'gemini',
-          'QUOTA_EXHAUSTED',
-          429,
-          DEFAULT_VOICE_MODEL
-        );
-      },
+    LocalUsageTracker.reset();
+    AudioPlayer.resetCacheTelemetry();
+    await localChatDb.clearAllConversations();
+
+    const conv = await localChatDb.createConversation('Voice Cache Test');
+    const msg = await localChatDb.addMessage(conv.id, {
+      role: 'assistant',
+      content: 'Hello from **Jexa**! Visit https://example.com for more.',
+      status: 'complete',
     });
+    const cleanText = 'Hello from Jexa! Visit for more.';
+    const requestedModel = DEFAULT_VOICE_MODEL;
+    const fallbackActualModel = 'gemini-3.8-flash-tts';
+
+    // First check -> miss
+    const miss1 = await localChatDb.getCachedAudio(msg.id, 'aura', requestedModel, cleanText);
+    assert.equal(miss1, null, 'First speaker request must be a cache miss');
+
+    // Save keyed by requested model + storing actual fallback model
+    const fakeWavBytes = new Uint8Array(2400).fill(7);
+    const audioBlob = new Blob([fakeWavBytes], { type: 'audio/wav' });
+    await localChatDb.saveCachedAudio({
+      messageId: msg.id,
+      conversationId: conv.id,
+      voiceId: 'aura',
+      model: requestedModel,
+      actualModel: fallbackActualModel,
+      text: cleanText,
+      blob: audioBlob,
+      mimeType: 'audio/wav',
+    });
+
+    // Repeat tap using requestedModel -> MUST HIT despite fallback model
+    const hit1 = await localChatDb.getCachedAudio(msg.id, 'aura', requestedModel, cleanText);
+    assert.ok(hit1, 'Second tap with requested model must hit cache even when TTS fell back to another model');
+    assert.equal(hit1!.actualModel, fallbackActualModel);
+    assert.equal(hit1!.blob.size, 2400);
+
+    // Confirm cache hit increments AudioPlayer telemetry without recording Gemini API calls
+    const beforeUsageCount = LocalUsageTracker.getSummary().totalEntriesRecorded;
+    AudioPlayer.recordCacheHit();
+    const afterUsageCount = LocalUsageTracker.getSummary().totalEntriesRecorded;
+    assert.equal(afterUsageCount, beforeUsageCount, 'Cached playback must record 0 Gemini API calls or tokens');
+    assert.equal(AudioPlayer.getSnapshot().cacheHits, 1);
+
+    // Changing voice / model / text invalidates cleanly
+    assert.equal(await localChatDb.getCachedAudio(msg.id, 'atlas', requestedModel, cleanText), null);
+    assert.equal(await localChatDb.getCachedAudio(msg.id, 'aura', 'gemini-3.8-flash-tts', cleanText), null);
+    assert.equal(await localChatDb.getCachedAudio(msg.id, 'aura', requestedModel, 'Edited text'), null);
+
+    const statsBeforeDel = await localChatDb.getAudioCacheStats();
+    assert.equal(statsBeforeDel.entryCount, 1);
+    assert.equal(statsBeforeDel.totalBytes, 2400);
+
+    // Deleting message removes cached audio too
+    await localChatDb.deleteMessage(msg.id, conv.id);
+    const statsAfterDel = await localChatDb.getAudioCacheStats();
+    assert.equal(statsAfterDel.entryCount, 0, 'Deleting message must delete cached audio clip');
+
+    // Check honest error when LocalGeminiService TTS fails (no silent WAV fallback!)
+    LocalConfigManager.setOverride('GEMINI_API_KEY', 'test-dummy-voice-key');
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ error: { code: 429, message: 'Resource exhausted', status: 'RESOURCE_EXHAUSTED' } }),
+        { status: 429, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
 
     let caught429: any = null;
     try {
-      await VoiceService.synthesizeSpeech({ text: 'Test quota error', voiceId: 'aura', model: DEFAULT_VOICE_MODEL });
+      await LocalGeminiService.synthesizeSpeechBlob({
+        text: 'Test quota error',
+        voiceId: 'aura',
+        model: DEFAULT_VOICE_MODEL,
+      });
     } catch (e) {
       caught429 = e;
     }
-    assert.ok(caught429 instanceof ProviderError, '429 must throw ProviderError instead of returning fake silent WAV');
-    assert.equal(caught429.statusCode, 429);
+    assert.ok(caught429 instanceof LocalGeminiError, '429 must throw LocalGeminiError instead of silent WAV');
+    assert.equal(caught429.status, 429);
     assert.equal(caught429.code, 'QUOTA_EXHAUSTED');
 
-    (AIProviderRegistry.getInstance() as any).getVoiceProvider = () => ({
-      providerType: 'gemini',
-      modelName: DEFAULT_VOICE_MODEL,
-      isConfigured: true,
-      async synthesizeSpeech() {
-        throw new Error('Request timed out on socket');
-      },
-    });
+    globalThis.fetch = (async () => {
+      const err: any = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      throw err;
+    }) as typeof fetch;
+
     let caughtTimeout: any = null;
     try {
-      await VoiceService.synthesizeSpeech({ text: 'Test timeout error', voiceId: 'aura', model: DEFAULT_VOICE_MODEL });
+      await LocalGeminiService.synthesizeSpeechBlob({
+        text: 'Test timeout error',
+        voiceId: 'aura',
+        model: DEFAULT_VOICE_MODEL,
+      });
     } catch (e) {
       caughtTimeout = e;
     }
-    assert.ok(caughtTimeout instanceof ProviderError, 'Timeout must throw ProviderError instead of returning fake silent WAV');
-    assert.equal(caughtTimeout.statusCode, 504);
+    assert.ok(caughtTimeout instanceof LocalGeminiError, 'Timeout must throw LocalGeminiError instead of silent WAV');
+    assert.equal(caughtTimeout.status, 504);
     assert.equal(caughtTimeout.code, 'VOICE_TIMEOUT');
+
+    // Verify buildAudioCacheKey determinism
+    assert.equal(
+      buildAudioCacheKey('m1', 'Aura', 'gemini-3.8-flash-lite-tts', 'Hi').cacheKey,
+      buildAudioCacheKey('m1', 'aura', 'GEMINI-3.8-FLASH-LITE-TTS', ' Hi ').cacheKey
+    );
+
+    // Verify live_voice usage accounting separation (verified vs estimated)
+    LocalUsageTracker.reset();
+    LocalUsageTracker.recordAICall({
+      provider: 'gemini',
+      model: DEFAULT_LIVE_MODEL,
+      purpose: 'live_voice',
+      promptTokens: 300,
+      completionTokens: 120,
+      totalTokens: 420,
+      usageStatus: 'VERIFIED',
+      durationMs: 1100,
+      status: 'ok',
+    });
+    LocalUsageTracker.recordAICall({
+      provider: 'gemini',
+      model: DEFAULT_VOICE_MODEL,
+      purpose: 'voice_tts',
+      promptChars: 80,
+      completionChars: 40,
+      durationMs: 400,
+      status: 'ok',
+    });
+    const usageSummary = LocalUsageTracker.getSummary();
+    assert.equal(usageSummary.verified.totalTokens, 420);
+    assert.equal(usageSummary.byPurpose.live_voice.totalTokens, 420);
+    assert(usageSummary.estimated.totalTokens > 0, 'Estimated voice call stored in estimated bucket only');
+
+    console.log('[Cache & Honest Voice Errors] Fallback-safe cache hit, delete cleanup, honest 429/504, & live_voice tracking PASS');
   } finally {
-    AIProviderRegistry.getInstance().getVoiceProvider = origGetVoice;
+    globalThis.fetch = origFetch;
+    LocalConfigManager.clearOverrides();
+    LocalUsageTracker.reset();
   }
-
-  // Verify buildAudioCacheKey determinism
-  assert.equal(
-    buildAudioCacheKey('m1', 'Aura', 'gemini-3.8-flash-lite-tts', 'Hi').cacheKey,
-    buildAudioCacheKey('m1', 'aura', 'GEMINI-3.8-FLASH-LITE-TTS', ' Hi ').cacheKey
-  );
-
-  // Verify live_voice usage accounting separation (verified vs estimated vs unknown)
-  UsageTracker.recordAICall({
-    provider: 'gemini',
-    model: DEFAULT_LIVE_MODEL,
-    purpose: 'live_voice',
-    promptTokens: 300,
-    completionTokens: 120,
-    totalTokens: 420,
-    usageStatus: 'VERIFIED',
-    durationMs: 1100,
-    status: 'ok',
-  });
-  UsageTracker.recordAICall({
-    provider: 'gemini',
-    model: DEFAULT_VOICE_MODEL,
-    purpose: 'voice_tts',
-    promptChars: 80,
-    completionChars: 40,
-    durationMs: 400,
-    status: 'ok',
-  });
-  const usageSummary = UsageTracker.getSummary();
-  assert.equal(usageSummary.verified.totalTokens, 420);
-  assert.equal(usageSummary.byPurpose.live_voice.totalTokens, 420);
-  assert(usageSummary.estimated.totalTokens > 0, 'Estimated voice call stored in estimated bucket only');
-
-  console.log('[Cache & Honest Voice Errors] Fallback-safe cache hit, delete cleanup, honest 429/504, & live_voice tracking PASS');
 }
 
 async function main() {
   await runTokenEfficiencyTests();
   await runLiveVoiceTests();
   await runAudioCacheAndHonestVoiceErrorTests();
-  console.log('\nALL VNEXT TESTS PASSED.');
+  console.log('\nALL VNEXT SERVERLESS TESTS PASSED.');
 }
 
 main().catch((err) => {

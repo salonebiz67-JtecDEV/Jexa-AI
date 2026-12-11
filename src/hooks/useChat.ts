@@ -41,14 +41,19 @@ export function useChat() {
   // Load conversations from local IndexedDB on mount
   const refreshConversations = useCallback(async (preferredId?: string) => {
     try {
-      const list = await localChatDb.listConversations();
+      const [list, dbSavedConvId] = await Promise.all([
+        localChatDb.listConversations(),
+        preferredId ? Promise.resolve(null) : localChatDb.getSetting<string>(ACTIVE_CONV_STORAGE_KEY),
+      ]);
       setConversations(list);
-      const targetId = preferredId || safeStorage.getItem(ACTIVE_CONV_STORAGE_KEY);
+      const targetId = preferredId || dbSavedConvId || safeStorage.getItem(ACTIVE_CONV_STORAGE_KEY);
       if (targetId && list.some((c) => c.id === targetId)) {
         setCurrentConversationId(targetId);
+        safeStorage.setItem(ACTIVE_CONV_STORAGE_KEY, targetId);
       } else if (list.length > 0) {
         setCurrentConversationId(list[0].id);
         safeStorage.setItem(ACTIVE_CONV_STORAGE_KEY, list[0].id);
+        void localChatDb.setSetting(ACTIVE_CONV_STORAGE_KEY, list[0].id);
       } else {
         setCurrentConversationId(null);
         setMessages([]);
@@ -111,6 +116,7 @@ export function useChat() {
       AudioPlayer.stop();
       setCurrentConversationId(id);
       safeStorage.setItem(ACTIVE_CONV_STORAGE_KEY, id);
+      void localChatDb.setSetting(ACTIVE_CONV_STORAGE_KEY, id);
     }
   }, []);
 
@@ -122,6 +128,7 @@ export function useChat() {
       setConversations((prev) => [newConv, ...prev]);
       setCurrentConversationId(newConv.id);
       safeStorage.setItem(ACTIVE_CONV_STORAGE_KEY, newConv.id);
+      void localChatDb.setSetting(ACTIVE_CONV_STORAGE_KEY, newConv.id);
       setMessages([]);
       return newConv.id;
     } catch (err: any) {
@@ -177,9 +184,11 @@ export function useChat() {
           if (remaining.length > 0) {
             setCurrentConversationId(remaining[0].id);
             safeStorage.setItem(ACTIVE_CONV_STORAGE_KEY, remaining[0].id);
+            void localChatDb.setSetting(ACTIVE_CONV_STORAGE_KEY, remaining[0].id);
           } else {
             setCurrentConversationId(null);
             safeStorage.removeItem(ACTIVE_CONV_STORAGE_KEY);
+            void localChatDb.removeSetting(ACTIVE_CONV_STORAGE_KEY);
             setMessages([]);
           }
         }
@@ -201,6 +210,7 @@ export function useChat() {
       setCurrentConversationId(null);
       setMessages([]);
       safeStorage.removeItem(ACTIVE_CONV_STORAGE_KEY);
+      void localChatDb.removeSetting(ACTIVE_CONV_STORAGE_KEY);
     } catch (err: any) {
       console.error('[useChat] Failed to clear conversations:', err);
       const msg = "Couldn't clear local chat history.";
@@ -258,6 +268,7 @@ export function useChat() {
         activeConvId = created.id;
         setCurrentConversationId(activeConvId);
         safeStorage.setItem(ACTIVE_CONV_STORAGE_KEY, activeConvId);
+        void localChatDb.setSetting(ACTIVE_CONV_STORAGE_KEY, activeConvId);
       }
 
       let turnMessageId =

@@ -1,4 +1,4 @@
-import { SearchDecisionService } from '../backend/src/services/search-decision.service';
+import { ClientSearchDecisionService } from '../src/services/searchDecision.service';
 import { assembleConversationContext } from '../ai/brain/context-handler';
 
 async function runContextualReasoningSuite() {
@@ -12,11 +12,10 @@ async function runContextualReasoningSuite() {
   // TEST 1: Contextual Follow-up Search Query Formulation
   // --------------------------------------------------------------------------
   console.log('[Test 1] Testing Contextual Search Query Formulation...');
-  const searchFollowUpDecision = await SearchDecisionService.evaluate(
+  const searchFollowUpDecision = ClientSearchDecisionService.evaluate(
     'can you search for that online?',
     undefined,
-    undefined,
-    'USER: Did EDSA make an announcement about Freetown power outage today?\nASSISTANT: I can check the latest announcements.'
+    'USER: Did EDSA make an announcement about Freetown power outage today?\nASSISTANT: I can check the latest announcements about EDSA power supply in Freetown.'
   );
 
   console.log('  Follow-up search decision:', {
@@ -43,9 +42,9 @@ async function runContextualReasoningSuite() {
   // --------------------------------------------------------------------------
   console.log('\n[Test 2] Testing Intelligent Tool Selection (Search vs Direct Answer)...');
 
-  const liveDecision = await SearchDecisionService.evaluate('latest EDSA power outage news in Freetown Sierra Leone');
-  const codingDecision = await SearchDecisionService.evaluate('write a TypeScript function to reverse a linked list');
-  const greetingDecision = await SearchDecisionService.evaluate('hello, how are you doing today?');
+  const liveDecision = ClientSearchDecisionService.evaluate('latest EDSA power outage news in Freetown Sierra Leone');
+  const codingDecision = ClientSearchDecisionService.evaluate('write a TypeScript function to reverse a linked list');
+  const greetingDecision = ClientSearchDecisionService.evaluate('hello, how are you doing today?');
 
   console.log('  Tool selection categories:', {
     liveSearch: liveDecision.shouldSearch,

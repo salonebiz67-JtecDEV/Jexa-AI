@@ -1,12 +1,12 @@
 import { useState, useEffect, useCallback } from 'react';
-import { ApiClient } from '../services/api.client';
 import { initVariablesStorage } from '../services/variablesStorage';
+import { LocalGeminiService } from '../services/localGemini.service';
+import { localChatDb } from '../services/localChatDb';
 import { BrainProfile, ProviderStatus, PersonalityStyle } from '../../shared/types';
 import { PERSONALITY_PRESETS } from '../../ai/brain/personality';
 import {
   AuthoritativeModelSelection,
   getModelSelection,
-  mergeServerBrainProfileSafely,
   resetModelSelection,
   saveModelSelection,
   subscribeModelSelection,
@@ -29,23 +29,32 @@ export function useBrainSettings() {
     try {
       setIsLoading(true);
       await initVariablesStorage();
-      const data = await ApiClient.getBrainProfile();
-      const reconciled = mergeServerBrainProfileSafely(data.profile, getModelSelection());
-      setModelSelection(reconciled);
-      setProfile({
-        ...data.profile,
-        selectedTextModel: reconciled.primaryChatModel,
-        selectedBackupModel: reconciled.backupChatModel,
-        backupEnabled: reconciled.backupEnabled,
-        selectedVoiceModel: reconciled.voiceTtsModel,
-        selectedLiveModel: reconciled.liveVoiceModel,
-        modelSelectionUpdatedAt: reconciled.updatedAt,
+      const localData = LocalGeminiService.getLocalBrainProfile();
+      const storedProfile = await localChatDb.getBrainProfile(localData.profile.id);
+      const sel = getModelSelection();
+
+      const mergedProfile: BrainProfile = {
+        ...localData.profile,
+        ...(storedProfile || {}),
+        id: localData.profile.id,
+        selectedTextProvider: 'gemini',
+        selectedTextModel: sel.primaryChatModel,
+        selectedBackupModel: sel.backupChatModel,
+        backupEnabled: sel.backupEnabled,
+        selectedVoiceProvider: 'gemini',
+        selectedVoiceModel: sel.voiceTtsModel,
+        selectedLiveModel: sel.liveVoiceModel,
+        modelSelectionUpdatedAt: sel.updatedAt,
         voiceSettings: {
-          ...data.profile.voiceSettings,
-          voiceId: reconciled.voicePersona,
+          ...localData.profile.voiceSettings,
+          ...(storedProfile?.voiceSettings || {}),
+          voiceId: sel.voicePersona,
         },
-      });
-      setProviderStatus(data.providerStatus);
+      };
+
+      setModelSelection(sel);
+      setProfile(mergedProfile);
+      setProviderStatus(localData.providerStatus);
     } catch (err) {
       console.error('[useBrainSettings] Fetch error:', err);
     } finally {
@@ -57,29 +66,46 @@ export function useBrainSettings() {
     fetchProfile();
   }, [fetchProfile]);
 
+  const persistProfileUpdates = useCallback(
+    async (updates: Partial<BrainProfile>): Promise<BrainProfile | null> => {
+      const base = profile || LocalGeminiService.getLocalBrainProfile().profile;
+      const next: BrainProfile = {
+        ...base,
+        ...updates,
+        toneParameters: updates.toneParameters
+          ? { ...base.toneParameters, ...updates.toneParameters }
+          : base.toneParameters,
+        voiceSettings: updates.voiceSettings
+          ? { ...base.voiceSettings, ...updates.voiceSettings }
+          : base.voiceSettings,
+      };
+      setProfile(next);
+      await localChatDb.saveBrainProfile(next);
+      return next;
+    },
+    [profile]
+  );
+
   const updatePersona = useCallback(
     async (personality: PersonalityStyle) => {
-      if (!profile) return;
       try {
-        const updated = await ApiClient.updateBrainProfile({ activePersonality: personality });
-        setProfile(updated);
+        await persistProfileUpdates({ activePersonality: personality });
       } catch (err) {
         console.error('[useBrainSettings] Update persona error:', err);
       }
     },
-    [profile]
+    [persistProfileUpdates]
   );
 
   const updateSettings = useCallback(
     async (updates: Partial<BrainProfile>) => {
       try {
-        const updated = await ApiClient.updateBrainProfile(updates);
-        setProfile(updated);
+        await persistProfileUpdates(updates);
       } catch (err) {
         console.error('[useBrainSettings] Update settings error:', err);
       }
     },
-    []
+    [persistProfileUpdates]
   );
 
   const updateModelSelection = useCallback(
@@ -110,4 +136,3 @@ export function useBrainSettings() {
     presets: PERSONALITY_PRESETS,
   };
 }
-

@@ -10,6 +10,7 @@ import {
   unregisterServiceWorkersAndClearCaches,
 } from './utils/platform.ts';
 import { initVariablesStorage } from './services/variablesStorage.ts';
+import { initLocalDatabase } from './services/localDbBootstrap.ts';
 
 if (typeof window !== 'undefined') {
   if (isNative()) {
@@ -55,7 +56,7 @@ if (typeof window !== 'undefined') {
   }
 }
 
-void initVariablesStorage().finally(() => {
+void Promise.allSettled([initVariablesStorage(), initLocalDatabase()]).finally(() => {
   createRoot(document.getElementById('root')!).render(
     <ErrorBoundary>
       <App />

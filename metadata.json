@@ -1,6 +1,6 @@
 {
   "name": "JEXA - AI Companion",
-  "description": "Production-ready AI companion web application powered by JOHNEY TEC, featuring modular AI brain architecture, provider abstraction, live voice mode, and Supabase memory foundation.",
+  "description": "Serverless AI companion web application powered by JOHNEY TEC, featuring modular AI brain architecture, direct Gemini integration, live voice mode, and IndexedDB local persistence.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

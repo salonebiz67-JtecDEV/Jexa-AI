@@ -1,8 +1,18 @@
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { LocalConfigManager } from '../../shared/config/local-config';
 import { isNative } from '../utils/platform';
+import { localChatDb } from './localChatDb';
+import {
+  PREDEFINED_VARIABLES,
+  PredefinedVariableDefinition,
+  PredefinedVariableKey,
+  VariableStatusRecord,
+  VariableVerificationStatus,
+  isPredefinedVariableKey,
+} from '../config/predefinedVariables';
 
 const KEY_PREFIX = 'jexa_env_var_';
+const STATUS_DB_KEY = 'jexa_predefined_var_status_v1';
 
 export type VariablesStorageMode = 'android_keystore' | 'web_local_storage' | 'memory_fallback';
 
@@ -11,7 +21,17 @@ export interface StoredVariable {
   value: string;
 }
 
-const variablesMap = new Map<string, string>();
+export interface PredefinedVariableEntry extends PredefinedVariableDefinition {
+  value: string;
+  configured: boolean;
+  status: VariableVerificationStatus;
+  lastTestedAt?: number;
+  lastError?: string;
+}
+
+const variablesMap = new Map<PredefinedVariableKey, string>();
+const statusMap = new Map<PredefinedVariableKey, VariableStatusRecord>();
+const testingSet = new Set<PredefinedVariableKey>();
 const listeners = new Set<() => void>();
 
 let initialized = false;
@@ -35,11 +55,15 @@ function ensureConfigSourceRegistered(): void {
   LocalConfigManager.registerSource({
     name: 'device-secure-storage',
     get(key: string): string | undefined {
-      return variablesMap.get(key);
+      const clean = (key || '').trim();
+      if (!isPredefinedVariableKey(clean)) return undefined;
+      return variablesMap.get(clean);
     },
     async getAsync(key: string): Promise<string | undefined> {
       await initVariablesStorage();
-      return variablesMap.get(key);
+      const clean = (key || '').trim();
+      if (!isPredefinedVariableKey(clean)) return undefined;
+      return variablesMap.get(clean);
     },
     listKeys(): string[] {
       return Array.from(variablesMap.keys()).sort((a, b) => a.localeCompare(b));
@@ -49,26 +73,16 @@ function ensureConfigSourceRegistered(): void {
 
 ensureConfigSourceRegistered();
 
-export function normalizeVariableName(rawName: string): string {
-  return (rawName || '').trim();
-}
-
-export function validateVariableName(rawName: string): { valid: boolean; name: string; error?: string } {
-  const name = normalizeVariableName(rawName);
-  if (!name) {
-    return { valid: false, name: '', error: 'Variable name is required.' };
+async function persistStatusMap(): Promise<void> {
+  const obj: Record<string, VariableStatusRecord> = {};
+  for (const [k, rec] of statusMap.entries()) {
+    obj[k] = rec;
   }
-  if (/\s/.test(name)) {
-    return { valid: false, name, error: 'Variable name cannot contain spaces or whitespace.' };
+  try {
+    await localChatDb.setSetting(STATUS_DB_KEY, obj);
+  } catch {
+    // Ignore status persistence errors
   }
-  if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name)) {
-    return {
-      valid: false,
-      name,
-      error: 'Use letters, numbers, underscores (_), dots (.), or hyphens (-), starting with a letter or _.',
-    };
-  }
-  return { valid: true, name };
 }
 
 export function getVariablesStorageMode(): VariablesStorageMode {
@@ -84,25 +98,73 @@ export async function initVariablesStorage(): Promise<void> {
     try {
       await SecureStorage.setKeyPrefix(KEY_PREFIX);
       const keys = await SecureStorage.keys();
-      for (const key of keys) {
-        const cleanKey = normalizeVariableName(key);
-        if (!cleanKey) continue;
+      for (const rawKey of keys) {
+        const cleanKey = (rawKey || '').trim();
+        if (!isPredefinedVariableKey(cleanKey)) continue;
         const val = await SecureStorage.getItem(cleanKey);
-        if (typeof val === 'string') {
-          variablesMap.set(cleanKey, val);
+        if (typeof val === 'string' && val.trim().length > 0) {
+          variablesMap.set(cleanKey, val.trim());
         }
       }
       storageMode = isNative() ? 'android_keystore' : 'web_local_storage';
     } catch {
       // Fallback to in-memory map if browser restricts storage (never log values)
       storageMode = 'memory_fallback';
-    } finally {
-      initialized = true;
-      notifyListeners();
     }
+
+    try {
+      const savedStatuses = await localChatDb.getSetting<Record<string, VariableStatusRecord>>(
+        STATUS_DB_KEY
+      );
+      if (savedStatuses && typeof savedStatuses === 'object') {
+        for (const [k, rec] of Object.entries(savedStatuses)) {
+          if (isPredefinedVariableKey(k) && rec && typeof rec.status === 'string') {
+            statusMap.set(k, rec);
+          }
+        }
+      }
+    } catch {
+      // Ignore status read errors
+    }
+
+    // Reconcile status with actual presence of secret values
+    for (const def of PREDEFINED_VARIABLES) {
+      const hasVal = Boolean(variablesMap.get(def.key)?.trim());
+      if (!hasVal) {
+        statusMap.set(def.key, { status: 'not_configured' });
+      } else if (!statusMap.has(def.key) || statusMap.get(def.key)?.status === 'not_configured') {
+        statusMap.set(def.key, { status: 'saved' });
+      }
+    }
+
+    initialized = true;
+    notifyListeners();
   })();
 
   return initPromise;
+}
+
+export function getPredefinedVariableEntries(): PredefinedVariableEntry[] {
+  return PREDEFINED_VARIABLES.map((def) => {
+    const value = variablesMap.get(def.key) || '';
+    const configured = value.trim().length > 0;
+    const isTesting = testingSet.has(def.key);
+    const rec = statusMap.get(def.key);
+    const status: VariableVerificationStatus = !configured
+      ? 'not_configured'
+      : isTesting
+      ? 'testing'
+      : rec?.status || 'saved';
+
+    return {
+      ...def,
+      value,
+      configured,
+      status,
+      lastTestedAt: rec?.lastTestedAt,
+      lastError: rec?.lastError,
+    };
+  });
 }
 
 export function listVariables(): StoredVariable[] {
@@ -111,97 +173,206 @@ export function listVariables(): StoredVariable[] {
     .map(([name, value]) => ({ name, value }));
 }
 
-export function listVariableNames(): string[] {
-  return Array.from(variablesMap.keys()).sort((a, b) => a.localeCompare(b));
-}
-
 export function getVariable(name: string): string | undefined {
-  const cleanName = normalizeVariableName(name);
-  if (!cleanName) return undefined;
+  const cleanName = (name || '').trim();
+  if (!isPredefinedVariableKey(cleanName)) return undefined;
   return variablesMap.get(cleanName);
 }
 
 export function hasVariable(name: string): boolean {
-  const cleanName = normalizeVariableName(name);
-  if (!cleanName) return false;
-  return variablesMap.has(cleanName);
+  const cleanName = (name || '').trim();
+  if (!isPredefinedVariableKey(cleanName)) return false;
+  return Boolean(variablesMap.get(cleanName)?.trim());
 }
 
-export async function setVariable(name: string, value: string): Promise<void> {
-  await initVariablesStorage();
-  const validation = validateVariableName(name);
-  if (!validation.valid) {
-    throw new Error(validation.error || 'Invalid variable name.');
-  }
-  if (typeof value !== 'string' || value.length === 0) {
-    throw new Error('Variable value cannot be empty.');
-  }
-
-  const cleanName = validation.name;
-  variablesMap.set(cleanName, value);
-
-  try {
-    await SecureStorage.setKeyPrefix(KEY_PREFIX);
-    await SecureStorage.setItem(cleanName, value);
-  } catch {
-    storageMode = 'memory_fallback';
-  }
-
-  notifyListeners();
-}
-
-export async function replaceVariable(
-  previousName: string | null,
-  newName: string,
-  newValue: string
+export async function savePredefinedVariableValue(
+  key: PredefinedVariableKey,
+  rawValue: string
 ): Promise<void> {
   await initVariablesStorage();
-  const validation = validateVariableName(newName);
-  if (!validation.valid) {
-    throw new Error(validation.error || 'Invalid variable name.');
+  if (!isPredefinedVariableKey(key)) {
+    throw new Error(`Unsupported API key variable: ${key}`);
   }
-  if (typeof newValue !== 'string' || newValue.length === 0) {
-    throw new Error('Variable value cannot be empty.');
-  }
-
-  const cleanPrev = previousName ? normalizeVariableName(previousName) : '';
-  const cleanNew = validation.name;
-
-  if (cleanPrev && cleanPrev !== cleanNew) {
-    variablesMap.delete(cleanPrev);
-    try {
-      await SecureStorage.setKeyPrefix(KEY_PREFIX);
-      await SecureStorage.removeItem(cleanPrev);
-    } catch {
-      // Ignore missing key on rename
-    }
+  const cleanValue = typeof rawValue === 'string' ? rawValue.trim() : '';
+  if (!cleanValue) {
+    throw new Error('Paste a non-empty API key value before saving.');
   }
 
-  variablesMap.set(cleanNew, newValue);
+  variablesMap.set(key, cleanValue);
+  statusMap.set(key, { status: 'saved' });
+
   try {
     await SecureStorage.setKeyPrefix(KEY_PREFIX);
-    await SecureStorage.setItem(cleanNew, newValue);
+    await SecureStorage.setItem(key, cleanValue);
   } catch {
     storageMode = 'memory_fallback';
   }
 
+  await persistStatusMap();
   notifyListeners();
 }
 
-export async function deleteVariable(name: string): Promise<void> {
+export async function deletePredefinedVariableValue(key: PredefinedVariableKey): Promise<void> {
   await initVariablesStorage();
-  const cleanName = normalizeVariableName(name);
-  if (!cleanName) return;
+  if (!isPredefinedVariableKey(key)) return;
 
-  variablesMap.delete(cleanName);
+  variablesMap.delete(key);
+  testingSet.delete(key);
+  statusMap.set(key, { status: 'not_configured' });
+
   try {
     await SecureStorage.setKeyPrefix(KEY_PREFIX);
-    await SecureStorage.removeItem(cleanName);
+    await SecureStorage.removeItem(key);
   } catch {
     // Ignore storage removal errors
   }
 
+  await persistStatusMap();
   notifyListeners();
+}
+
+export async function testPredefinedVariable(key: PredefinedVariableKey): Promise<{
+  valid: boolean;
+  status: 'verified' | 'invalid' | 'not_configured';
+  message: string;
+}> {
+  await initVariablesStorage();
+  const value = (variablesMap.get(key) || '').trim();
+  if (!value) {
+    statusMap.set(key, { status: 'not_configured' });
+    await persistStatusMap();
+    notifyListeners();
+    return {
+      valid: false,
+      status: 'not_configured',
+      message: `${key} is not configured.`,
+    };
+  }
+
+  testingSet.add(key);
+  notifyListeners();
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    if (key === 'GEMINI_API_KEY') {
+      const res = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+        {
+          method: 'GET',
+          headers: {
+            'x-goog-api-key': value,
+          },
+          signal: controller.signal,
+        }
+      );
+
+      let errMsg = '';
+      if (!res.ok) {
+        try {
+          const data = await res.json();
+          errMsg = data?.error?.message || '';
+        } catch {
+          errMsg = '';
+        }
+        const cleanErr =
+          res.status === 400 || res.status === 401 || res.status === 403
+            ? errMsg || 'Invalid or unauthorized Gemini API key.'
+            : errMsg || `Gemini returned HTTP ${res.status}.`;
+        statusMap.set(key, {
+          status: 'invalid',
+          lastTestedAt: Date.now(),
+          lastError: cleanErr,
+        });
+        return { valid: false, status: 'invalid', message: cleanErr };
+      }
+
+      statusMap.set(key, {
+        status: 'verified',
+        lastTestedAt: Date.now(),
+      });
+      return {
+        valid: true,
+        status: 'verified',
+        message: 'Gemini API key verified.',
+      };
+    }
+
+    if (key === 'TAVILY_API_KEY') {
+      const res = await fetch('https://api.tavily.com/search', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          api_key: value,
+          query: 'hello world',
+          search_depth: 'basic',
+          max_results: 1,
+          include_answer: false,
+          include_raw_content: false,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        let errMsg = '';
+        try {
+          const data = await res.json();
+          errMsg = data?.detail?.error || data?.error || data?.message || '';
+        } catch {
+          errMsg = '';
+        }
+        const cleanErr =
+          res.status === 401 || res.status === 403
+            ? errMsg || 'Invalid or unauthorized Tavily API key.'
+            : res.status === 429
+            ? 'Tavily rate limit or monthly quota reached.'
+            : errMsg || `Tavily returned HTTP ${res.status}.`;
+        statusMap.set(key, {
+          status: 'invalid',
+          lastTestedAt: Date.now(),
+          lastError: cleanErr,
+        });
+        return { valid: false, status: 'invalid', message: cleanErr };
+      }
+
+      statusMap.set(key, {
+        status: 'verified',
+        lastTestedAt: Date.now(),
+      });
+      return {
+        valid: true,
+        status: 'verified',
+        message: 'Tavily Search API key verified.',
+      };
+    }
+
+    return {
+      valid: false,
+      status: 'invalid',
+      message: `Validation is not supported for ${key}.`,
+    };
+  } catch (err: any) {
+    const isAbort = err?.name === 'AbortError';
+    const message = isAbort
+      ? 'Validation request timed out after 12 seconds.'
+      : key === 'TAVILY_API_KEY'
+      ? 'Could not reach api.tavily.com from browser (check network or CORS restrictions).'
+      : 'Network error reaching provider validation endpoint.';
+    statusMap.set(key, {
+      status: 'invalid',
+      lastTestedAt: Date.now(),
+      lastError: message,
+    });
+    return { valid: false, status: 'invalid', message };
+  } finally {
+    clearTimeout(timeout);
+    testingSet.delete(key);
+    await persistStatusMap();
+    notifyListeners();
+  }
 }
 
 export function subscribeVariables(listener: () => void): () => void {

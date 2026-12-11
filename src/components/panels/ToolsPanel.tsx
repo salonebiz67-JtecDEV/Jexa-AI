@@ -17,11 +17,10 @@ import {
   ChevronRight,
   ChevronDown,
   Loader2,
-  ShieldCheck,
   Info,
   Volume2,
 } from 'lucide-react';
-import { ApiClient, ToolTestResult, hasConfiguredBackend } from '../../services/api.client';
+import { ApiClient, ToolTestResult } from '../../services/api.client';
 import { LocalGeminiService } from '../../services/localGemini.service';
 import { safeStorage } from '../../services/storage';
 import { AudioPlayer, AudioPlayerSnapshot } from '../../services/audioPlayer';
@@ -249,6 +248,7 @@ interface ToolStatusItem {
   permissionLevel?: 'read_only' | 'sensitive' | 'write' | string;
   enabled: boolean;
   available: boolean;
+  unavailableReason?: string;
   callsToday: number;
   totalCalls: number;
   successCount: number;
@@ -476,128 +476,13 @@ function parsePositiveInt(raw: string): number | undefined {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
-interface SecurityAuditEvent {
-  id: string;
-  timestamp: string;
-  timestampMs: number;
-  eventType: string;
-  severity: 'info' | 'warning' | 'critical';
-  actorUserId?: string;
-  actorEmail?: string;
-  actorRole?: string;
-  ip?: string;
-  method?: string;
-  path?: string;
-  statusCode?: number;
-  summary: string;
-  details?: Record<string, any>;
-}
-
-interface SecurityCounts24h {
-  ownerLogins: number;
-  failedAuthAttempts: number;
-  unauthorizedAdminAttempts: number;
-  configChanges: number;
-}
-
-interface AuditDurabilityInfo {
-  mode: 'supabase_durable' | 'in_memory_only';
-  durableConfigured: boolean;
-  tableName: string;
-  persistedCount: number;
-  persistenceErrorCount: number;
-  lastPersistenceError?: string;
-  lastPersistenceSuccessAt?: string;
-  bufferedInMemory: number;
-  maxMemoryEntries: number;
-}
-
-interface SecurityStatusData {
-  setup: {
-    authConfigured: boolean;
-    hasOwnerConfigured: boolean;
-    ownerUserIdConfigured: boolean;
-    ownerEmailConfigured: boolean;
-    serviceRoleConfigured: boolean;
-    requireAuthForChat: boolean;
-  };
-  gatewayActive: boolean;
-  gatewayEnforced?: boolean;
-  gateway?: {
-    configured: boolean;
-    active: boolean;
-    enforced: boolean;
-    reachable: boolean;
-    latencyMs: number;
-    error?: string;
-    textProvider: string;
-    model: string;
-    backupModel: string;
-  };
-  providers?: {
-    text: {
-      type: string;
-      status: string;
-      configured: boolean;
-      model: string;
-      backupModel?: string;
-    };
-    voice: {
-      type: string;
-      status: string;
-      configured: boolean;
-      model: string;
-    };
-  };
-  rateLimiting: {
-    mode: string;
-    upstashConfigured?: boolean;
-    failClosedPolicy?: string;
-    failClosedActiveForCritical?: boolean;
-    activeMemoryBuckets?: number;
-    maxMemoryKeys?: number;
-    upstashErrorsCount?: number;
-    fallbackCount?: number;
-    failClosedRejectionsCount?: number;
-    lastUpstashError?: string;
-    upstashHealth?: {
-      configured: boolean;
-      reachable: boolean;
-      latencyMs: number;
-      error?: string;
-    };
-  };
-  auditPersistence?: AuditDurabilityInfo;
-  auth?: {
-    cacheTtlMs: number;
-    cachedTokensCount: number;
-    revokedTokensCount: number;
-  };
-  countsLast24h: SecurityCounts24h;
-  recentGatewayErrors?: Array<{
-    id: string;
-    timestamp: string;
-    timestampMs: number;
-    model: string;
-    statusCode?: number;
-    code?: string;
-    message: string;
-  }>;
-}
-
-type SecurityFilterCategory = 'all' | 'auth' | 'blocked' | 'config';
-
 export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
-  const [activeTab, setActiveTab] = useState<'usage' | 'tools' | 'security'>('usage');
+  const [activeTab, setActiveTab] = useState<'usage' | 'tools'>('usage');
   const [callLogFilter, setCallLogFilter] = useState<'recent' | 'failed' | 'expensive' | 'messages'>('recent');
   const [expandedMessageId, setExpandedMessageId] = useState<string | null>(null);
-  const [securityFilter, setSecurityFilter] = useState<SecurityFilterCategory>('all');
 
   const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [tools, setTools] = useState<ToolStatusItem[]>([]);
-  const [securityStatus, setSecurityStatus] = useState<SecurityStatusData | null>(null);
-  const [securityEvents, setSecurityEvents] = useState<SecurityAuditEvent[]>([]);
-  const [securityCounts24h, setSecurityCounts24h] = useState<SecurityCounts24h | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -650,6 +535,19 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
   const [draftRpd, setDraftRpd] = useState('');
   const [draftTpd, setDraftTpd] = useState('');
 
+  useEffect(() => {
+    void localChatDb.getSetting<PerModelLimitsMap>(PER_MODEL_LIMITS_KEY).then((saved) => {
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+        setModelLimits(saved);
+        try {
+          safeStorage.setItem(PER_MODEL_LIMITS_KEY, JSON.stringify(saved));
+        } catch {
+          // ignore storage errors
+        }
+      }
+    });
+  }, []);
+
   const persistModelLimits = useCallback((next: PerModelLimitsMap) => {
     setModelLimits(next);
     try {
@@ -657,9 +555,8 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
     } catch {
       // ignore storage errors
     }
+    void localChatDb.setSetting(PER_MODEL_LIMITS_KEY, next);
   }, []);
-
-  const backendConfigured = hasConfiguredBackend();
 
   const fetchData = useCallback(async (isInitial = false) => {
     try {
@@ -669,32 +566,13 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
       // Ignore cache stats read error
     }
 
-    if (!hasConfiguredBackend()) {
-      if (isInitial) setLoading(true);
-      else setRefreshing(true);
-      try {
-        const localSummary = await ApiClient.getUsageSummary();
-        setSummary(localSummary);
-        setTools((prev) => (prev.length > 0 ? prev : BUILT_IN_TOOLS_CATALOG));
-        setError(null);
-      } catch (err: any) {
-        setError(err?.message || 'Failed to read local usage telemetry.');
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
-      }
-      return;
-    }
-
     if (isInitial) setLoading(true);
     else setRefreshing(true);
 
     try {
-      const [usageRes, toolsRes, secStatusRes, secLogsRes] = await Promise.allSettled([
+      const [usageRes, toolsRes] = await Promise.allSettled([
         ApiClient.getUsageSummary(),
         ApiClient.getToolsStatus(),
-        ApiClient.getSecurityStatus(),
-        ApiClient.getSecurityAuditLogs(100),
       ]);
 
       const failures: string[] = [];
@@ -712,24 +590,10 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
         failures.push(toolsRes.reason?.message || 'Tools status unavailable');
       }
 
-      if (secStatusRes.status === 'fulfilled') {
-        setSecurityStatus(secStatusRes.value || null);
-      }
-      if (secLogsRes.status === 'fulfilled') {
-        setSecurityEvents(secLogsRes.value?.events || []);
-        setSecurityCounts24h(
-          secLogsRes.value?.countsLast24h ||
-            (secStatusRes.status === 'fulfilled' ? secStatusRes.value?.countsLast24h : null) ||
-            null
-        );
-      } else if (secStatusRes.status === 'fulfilled') {
-        setSecurityCounts24h(secStatusRes.value?.countsLast24h || null);
-      }
-
       setError(failures.length > 0 ? failures[0] : null);
     } catch (err: any) {
       setTools((prev) => (prev.length > 0 ? prev : BUILT_IN_TOOLS_CATALOG));
-      setError(err?.message || 'Failed to load usage, tools, and security status.');
+      setError(err?.message || 'Failed to load usage and tool status.');
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -887,39 +751,6 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
     if (callLogFilter === 'expensive') return summary.mostExpensiveMessages || [];
     return summary.recentCalls || [];
   }, [summary, callLogFilter]);
-
-  const filteredSecurityEvents: SecurityAuditEvent[] = useMemo(() => {
-    if (securityFilter === 'all') return securityEvents;
-    if (securityFilter === 'blocked') {
-      return securityEvents.filter((ev) =>
-        ['unauthorized_admin_access', 'rate_limiter_degraded', 'gateway_unavailable'].includes(ev.eventType)
-      );
-    }
-    if (securityFilter === 'auth') {
-      return securityEvents.filter((ev) =>
-        [
-          'owner_login_success',
-          'user_login_success',
-          'auth_login_failed',
-          'owner_logout',
-          'user_logout',
-          'session_restored',
-          'auth_refresh_failed',
-        ].includes(ev.eventType)
-      );
-    }
-    return securityEvents.filter((ev) =>
-      [
-        'provider_config_changed',
-        'gateway_config_changed',
-        'security_config_changed',
-        'brain_profile_changed',
-        'tool_toggled',
-        'tool_tested',
-        'provider_tested',
-      ].includes(ev.eventType)
-    );
-  }, [securityEvents, securityFilter]);
 
   const purposeEntries = useMemo(() => {
     const order = [
@@ -1104,26 +935,12 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
               ({tools.length})
             </span>
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'security'}
-            onClick={() => setActiveTab('security')}
-            className={`min-h-[38px] px-3.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-              activeTab === 'security'
-                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                : 'text-slate-400 hover:text-slate-200 border border-transparent'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5" />
-            <span>Security</span>
-          </button>
         </div>
 
         <div className="flex items-center gap-2.5 text-[11px] font-mono text-slate-400 tabular-nums flex-wrap">
           <span className="inline-flex items-center gap-1.5 text-emerald-300">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            <span>Development Access</span>
+            <span>Serverless On-Device</span>
           </span>
           {summary && (
             <span className="text-slate-500">
@@ -1136,15 +953,6 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
       {/* Main Content */}
       <div className="flex-1 overflow-y-auto p-3 sm:p-5 pb-safe pl-safe pr-safe">
         <div className="max-w-5xl mx-auto space-y-4 pb-10">
-          {!backendConfigured && (
-            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-200 text-xs flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <span>
-                Standalone device mode: displaying live local Gemini API telemetry from this device alongside registered tool definitions and local model limits. Server-side tool execution and security audit logs activate when a backend URL is configured in Variables.
-              </span>
-            </div>
-          )}
-
           {error && (
             <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -1155,7 +963,7 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
           {loading && !summary && tools.length === 0 ? (
             <div className="py-16 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
               <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
-              <span>Loading usage, tool, and security telemetry…</span>
+              <span>Loading usage and tool telemetry…</span>
             </div>
           ) : activeTab === 'usage' ? (
             /* ============================================================ */
@@ -1167,9 +975,7 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
                 <div className="flex items-start gap-2 min-w-0">
                   <Info className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
                   <span>
-                    {summary?.source === 'local'
-                      ? 'Tracking direct on-device Gemini API responses (last 500 calls stored locally). '
-                      : 'Tracking live in-memory server telemetry (resets on backend restart). '}
+                    Tracking direct on-device Gemini &amp; Tavily API responses (persisted locally in IndexedDB).{' '}
                     <span className="text-emerald-300 font-medium">VERIFIED</span> counts come strictly from Gemini{' '}
                     <code className="font-mono text-slate-200">usageMetadata</code>;{' '}
                     <span className="text-amber-300 font-medium">ESTIMATED</span> (chars/4) and{' '}
@@ -1895,7 +1701,7 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
                 </div>
               </div>
             </div>
-          ) : activeTab === 'tools' ? (
+          ) : (
             /* ============================================================ */
             /* TAB 2: COMPACT TOOL CARDS WITH PER-TOOL TEST                 */
             /* ============================================================ */
@@ -1998,6 +1804,13 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
                           </div>
                         </div>
 
+                        {/* Unavailable Reason (if unavailable) */}
+                        {!tool.available && tool.unavailableReason && (
+                          <div className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-1.5 break-words">
+                            {tool.unavailableReason}
+                          </div>
+                        )}
+
                         {/* Last Error (if any) */}
                         {tool.lastError && (
                           <div className="text-[11px] font-mono text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-2.5 py-1.5 break-words">
@@ -2075,311 +1888,6 @@ export const ToolsPanel: React.FC<ToolsPanelProps> = ({ onBack }) => {
                   })}
                 </div>
               )}
-            </div>
-          ) : (
-            /* ============================================================ */
-            /* TAB 3: OWNER SECURITY & AUDIT LOG                            */
-            /* ============================================================ */
-            <div className="space-y-4">
-              {/* Security Posture Cards */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08]">
-                  <div className="text-[11px] font-medium text-slate-400">
-                    {securityStatus?.setup?.authConfigured ? 'Owner Binding' : 'Access Mode'}
-                  </div>
-                  <div className="text-sm font-semibold text-white mt-1 truncate">
-                    {securityStatus?.setup?.authConfigured
-                      ? securityStatus.setup.ownerUserIdConfigured
-                        ? 'OWNER_USER_ID'
-                        : securityStatus.setup.ownerEmailConfigured
-                        ? 'OWNER_EMAIL'
-                        : 'app_metadata'
-                      : 'Development Mode'}
-                  </div>
-                  <div className="text-[11px] font-mono text-emerald-400 mt-1 truncate">
-                    {securityStatus?.setup?.authConfigured
-                      ? `Server-verified · TTL ${securityStatus?.auth?.cacheTtlMs ?? 5000}ms`
-                      : 'Open local access · Login not required'}
-                  </div>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08]">
-                  <div className="text-[11px] font-medium text-slate-400">AI Gateway</div>
-                  <div className="text-sm font-semibold text-white mt-1 truncate">
-                    {securityStatus?.gateway?.reachable
-                      ? 'LiteLLM Online'
-                      : securityStatus?.gatewayEnforced
-                      ? 'Enforced (Offline)'
-                      : securityStatus?.gatewayActive
-                      ? 'LiteLLM Unreachable'
-                      : 'Direct Gemini'}
-                  </div>
-                  <div
-                    className={`text-[11px] font-mono mt-1 truncate ${
-                      securityStatus?.gateway?.reachable
-                        ? 'text-emerald-400'
-                        : securityStatus?.gatewayEnforced
-                        ? 'text-rose-400'
-                        : 'text-slate-400'
-                    }`}
-                  >
-                    {securityStatus?.gateway?.reachable
-                      ? `${securityStatus.gatewayEnforced ? 'Enforced · ' : ''}${securityStatus.gateway.latencyMs}ms`
-                      : securityStatus?.gateway?.error || 'Voice TTS & Live direct'}
-                  </div>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08]">
-                  <div className="text-[11px] font-medium text-slate-400">Rate Limiting</div>
-                  <div className="text-sm font-semibold text-white mt-1 truncate">
-                    {securityStatus?.rateLimiting?.mode === 'upstash_redis'
-                      ? 'Upstash Redis'
-                      : securityStatus?.rateLimiting?.mode === 'fail_closed_unavailable'
-                      ? 'Fail-Closed (503)'
-                      : securityStatus?.rateLimiting?.mode === 'degraded_memory_fallback'
-                      ? 'Degraded Memory'
-                      : 'In-Memory'}
-                  </div>
-                  <div
-                    className={`text-[11px] font-mono mt-1 truncate ${
-                      securityStatus?.rateLimiting?.upstashHealth?.reachable
-                        ? 'text-emerald-400'
-                        : securityStatus?.rateLimiting?.upstashConfigured
-                        ? 'text-rose-400'
-                        : 'text-amber-300'
-                    }`}
-                  >
-                    {securityStatus?.rateLimiting?.upstashHealth?.reachable
-                      ? `Upstash ${securityStatus.rateLimiting.upstashHealth.latencyMs}ms · ${securityStatus.rateLimiting.failClosedPolicy || 'critical_prod'}`
-                      : securityStatus?.rateLimiting?.upstashConfigured
-                      ? `Upstash down (${securityStatus.rateLimiting.failClosedPolicy || 'critical_prod'})`
-                      : `No Redis (${securityStatus?.rateLimiting?.activeMemoryBuckets ?? 0} keys)`}
-                  </div>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08]">
-                  <div className="text-[11px] font-medium text-slate-400">Audit Persistence</div>
-                  <div className="text-sm font-semibold text-white mt-1 truncate">
-                    {securityStatus?.auditPersistence?.mode === 'supabase_durable'
-                      ? 'Supabase Durable'
-                      : 'In-Memory Only'}
-                  </div>
-                  <div
-                    className={`text-[11px] font-mono mt-1 truncate ${
-                      securityStatus?.auditPersistence?.mode === 'supabase_durable' &&
-                      !securityStatus?.auditPersistence?.lastPersistenceError
-                        ? 'text-emerald-400'
-                        : 'text-amber-300'
-                    }`}
-                  >
-                    {securityStatus?.auditPersistence?.mode === 'supabase_durable'
-                      ? securityStatus.auditPersistence.lastPersistenceError
-                        ? `DB Err: ${securityStatus.auditPersistence.lastPersistenceError}`
-                        : `${securityStatus.auditPersistence.persistedCount} written · RLS on`
-                      : 'Resets on restart'}
-                  </div>
-                </div>
-              </div>
-
-              {/* Infrastructure Warnings (Honest Status) */}
-              {((securityStatus?.gatewayEnforced && !securityStatus?.gateway?.reachable) ||
-                (securityStatus?.rateLimiting?.upstashConfigured &&
-                  !securityStatus?.rateLimiting?.upstashHealth?.reachable) ||
-                securityStatus?.auditPersistence?.mode === 'in_memory_only') && (
-                <div className="p-3 rounded-xl bg-amber-500/[0.07] border border-amber-500/25 text-[11px] text-amber-200/90 space-y-1">
-                  {securityStatus?.gatewayEnforced && !securityStatus?.gateway?.reachable && (
-                    <div className="flex items-start gap-2 text-rose-300">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <span>
-                        <strong>LiteLLM Gateway Enforced & Unreachable:</strong>{' '}
-                        {securityStatus.gateway?.error || 'Text chat fails closed until the private gateway responds.'}
-                      </span>
-                    </div>
-                  )}
-                  {securityStatus?.rateLimiting?.upstashConfigured &&
-                    !securityStatus?.rateLimiting?.upstashHealth?.reachable && (
-                      <div className="flex items-start gap-2 text-rose-300">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        <span>
-                          <strong>Upstash Redis Unreachable:</strong>{' '}
-                          {securityStatus.rateLimiting.upstashHealth?.error ||
-                            securityStatus.rateLimiting.lastUpstashError ||
-                            'Distributed rate limiter degraded.'}
-                        </span>
-                      </div>
-                    )}
-                  {securityStatus?.auditPersistence?.mode === 'in_memory_only' && (
-                    <div className="flex items-start gap-2">
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                      <span>
-                        Audit logs are currently in-memory only. Configure{' '}
-                        <code className="font-mono text-amber-100">SUPABASE_SERVICE_ROLE_KEY</code> and create{' '}
-                        <code className="font-mono text-amber-100">jexa_security_audit_logs</code> for durable storage.
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Recent Gateway Errors (Scrubbed) */}
-              {securityStatus?.recentGatewayErrors && securityStatus.recentGatewayErrors.length > 0 && (
-                <div className="p-3.5 rounded-xl bg-[#0b101b] border border-rose-500/25 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="text-xs font-semibold text-rose-300">Recent Gateway Errors</h2>
-                    <span className="text-[11px] font-mono text-slate-400">
-                      {securityStatus.recentGatewayErrors.length} recent
-                    </span>
-                  </div>
-                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                    {securityStatus.recentGatewayErrors.map((gErr) => (
-                      <div
-                        key={gErr.id}
-                        className="px-2.5 py-2 rounded-lg bg-[#0d1320] border border-white/[0.06] text-[11px] space-y-0.5"
-                      >
-                        <div className="flex items-center justify-between gap-2 font-mono text-slate-400">
-                          <span className="text-rose-300 truncate">
-                            {gErr.model}
-                            {gErr.statusCode ? ` · HTTP ${gErr.statusCode}` : ''}
-                            {gErr.code ? ` · ${gErr.code}` : ''}
-                          </span>
-                          <span className="shrink-0">{formatTimeShort(gErr.timestampMs)}</span>
-                        </div>
-                        <div className="text-slate-300 break-words">{gErr.message}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* 24h Security Activity KPIs */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08]">
-                  <div className="text-[11px] font-medium text-slate-400">Owner Logins (24h)</div>
-                  <div className="text-xl font-semibold text-emerald-400 font-mono tabular-nums mt-1">
-                    {securityCounts24h?.ownerLogins ?? 0}
-                  </div>
-                </div>
-                <div className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08]">
-                  <div className="text-[11px] font-medium text-slate-400">Failed Logins (24h)</div>
-                  <div
-                    className={`text-xl font-semibold font-mono tabular-nums mt-1 ${
-                      (securityCounts24h?.failedAuthAttempts ?? 0) > 0
-                        ? 'text-amber-300'
-                        : 'text-slate-200'
-                    }`}
-                  >
-                    {securityCounts24h?.failedAuthAttempts ?? 0}
-                  </div>
-                </div>
-                <div className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08]">
-                  <div className="text-[11px] font-medium text-slate-400">Blocked Admin (24h)</div>
-                  <div
-                    className={`text-xl font-semibold font-mono tabular-nums mt-1 ${
-                      (securityCounts24h?.unauthorizedAdminAttempts ?? 0) > 0
-                        ? 'text-rose-400'
-                        : 'text-slate-200'
-                    }`}
-                  >
-                    {securityCounts24h?.unauthorizedAdminAttempts ?? 0}
-                  </div>
-                </div>
-                <div className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08]">
-                  <div className="text-[11px] font-medium text-slate-400">Config Actions (24h)</div>
-                  <div className="text-xl font-semibold text-cyan-300 font-mono tabular-nums mt-1">
-                    {securityCounts24h?.configChanges ?? 0}
-                  </div>
-                </div>
-              </div>
-
-              {/* Audit Events List */}
-              <div className="p-3.5 rounded-xl bg-[#0b101b] border border-white/[0.08] space-y-3">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div>
-                    <h2 className="text-xs font-semibold text-white">Security Audit Log</h2>
-                    <p className="text-[11px] text-slate-400">
-                      Authentication, blocked unauthorized admin requests, and configuration changes (credentials stripped).
-                    </p>
-                  </div>
-                  <div className="inline-flex p-0.5 rounded-lg bg-[#0d1320] border border-white/[0.07]">
-                    {(
-                      [
-                        { id: 'all', label: 'All' },
-                        { id: 'auth', label: 'Auth' },
-                        { id: 'blocked', label: 'Blocked' },
-                        { id: 'config', label: 'Config' },
-                      ] as const
-                    ).map((cat) => (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => setSecurityFilter(cat.id)}
-                        className={`px-2.5 py-1.5 rounded-md text-[11px] font-medium cursor-pointer transition-colors whitespace-nowrap ${
-                          securityFilter === cat.id
-                            ? 'bg-white/[0.1] text-white'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        {cat.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {filteredSecurityEvents.length === 0 ? (
-                  <div className="py-8 text-center text-xs text-slate-500">
-                    No matching security events recorded yet.
-                  </div>
-                ) : (
-                  <div className="space-y-1.5 max-h-96 overflow-y-auto pr-0.5">
-                    {filteredSecurityEvents.map((ev) => {
-                      const badgeCls =
-                        ev.severity === 'critical'
-                          ? 'text-rose-300 bg-rose-500/15 border-rose-500/30'
-                          : ev.severity === 'warning'
-                          ? 'text-amber-300 bg-amber-500/15 border-amber-500/30'
-                          : 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30';
-
-                      return (
-                        <div
-                          key={ev.id}
-                          className="px-3 py-2.5 rounded-lg bg-[#0d1320] border border-white/[0.06] space-y-1"
-                        >
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span
-                                className={`px-1.5 py-0.5 rounded border text-[10px] font-mono uppercase shrink-0 ${badgeCls}`}
-                              >
-                                {ev.severity}
-                              </span>
-                              <span className="text-xs font-mono text-white truncate">
-                                {ev.eventType}
-                              </span>
-                              {ev.statusCode ? (
-                                <span className="text-[11px] font-mono text-slate-400">
-                                  HTTP {ev.statusCode}
-                                </span>
-                              ) : null}
-                            </div>
-                            <span className="text-[10px] font-mono text-slate-500 tabular-nums shrink-0">
-                              {formatTimeShort(ev.timestampMs)}
-                            </span>
-                          </div>
-                          <div className="text-xs text-slate-300 break-words">{ev.summary}</div>
-                          <div className="text-[10px] font-mono text-slate-500 flex items-center gap-2 flex-wrap">
-                            {ev.actorEmail && <span>Actor: {ev.actorEmail}</span>}
-                            {ev.actorRole && <span>Role: {ev.actorRole}</span>}
-                            {ev.method && ev.path && (
-                              <span>
-                                Route: {ev.method} {ev.path}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
             </div>
           )}
         </div>

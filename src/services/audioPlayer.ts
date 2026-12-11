@@ -1,4 +1,5 @@
 import { safeStorage } from './storage';
+import { localChatDb } from './localChatDb';
 
 /**
  * Audio Player Service for JEXA AI Companion
@@ -97,6 +98,40 @@ class AudioPlayerService {
     } catch {
       // ignore storage errors
     }
+    void localChatDb.setSetting(AUDIO_CACHE_TELEMETRY_KEY, this._telemetry).catch(() => {
+      // ignore IndexedDB errors
+    });
+  }
+
+  public hydrateTelemetry(stored?: Partial<PersistedAudioCacheTelemetry> | null): void {
+    if (!stored || typeof stored !== 'object') return;
+    this._telemetry = {
+      cacheHits:
+        typeof stored.cacheHits === 'number'
+          ? Math.max(this._telemetry.cacheHits, stored.cacheHits)
+          : this._telemetry.cacheHits,
+      cacheMisses:
+        typeof stored.cacheMisses === 'number'
+          ? Math.max(this._telemetry.cacheMisses, stored.cacheMisses)
+          : this._telemetry.cacheMisses,
+      ttsSynthesisRequests:
+        typeof stored.ttsSynthesisRequests === 'number'
+          ? Math.max(this._telemetry.ttsSynthesisRequests, stored.ttsSynthesisRequests)
+          : this._telemetry.ttsSynthesisRequests,
+      lastPlaybackMessageId:
+        typeof stored.lastPlaybackMessageId === 'string'
+          ? stored.lastPlaybackMessageId
+          : this._telemetry.lastPlaybackMessageId,
+      lastPlaybackCached:
+        typeof stored.lastPlaybackCached === 'boolean'
+          ? stored.lastPlaybackCached
+          : this._telemetry.lastPlaybackCached,
+      lastPlaybackModel:
+        typeof stored.lastPlaybackModel === 'string'
+          ? stored.lastPlaybackModel
+          : this._telemetry.lastPlaybackModel,
+    };
+    this.notify();
   }
 
   public getSnapshot(): AudioPlayerSnapshot {
@@ -163,6 +198,9 @@ class AudioPlayerService {
     } catch {
       // ignore
     }
+    void localChatDb.removeSetting(AUDIO_CACHE_TELEMETRY_KEY).catch(() => {
+      // ignore
+    });
     this.notify();
   }
 

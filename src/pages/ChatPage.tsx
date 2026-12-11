@@ -18,7 +18,6 @@ import { SearchDialog } from '../components/dialogs/SearchDialog';
 import { ShareDialog } from '../components/dialogs/ShareDialog';
 import { SettingsDialog } from '../components/dialogs/SettingsDialog';
 import { PWAInstallBanner } from '../components/common/PWAInstallBanner';
-import { ServerUnreachableBanner } from '../components/common/ServerUnreachableBanner';
 import { OfflineIndicator } from '../components/common/OfflineIndicator';
 import { ToastContainer } from '../components/common/ToastContainer';
 import { useChat } from '../hooks/useChat';
@@ -27,7 +26,7 @@ import { AudioPlayer, AudioPlayerSnapshot } from '../services/audioPlayer';
 import { safeStorage } from '../services/storage';
 import { localChatDb } from '../services/localChatDb';
 import { showToast } from '../services/toast';
-import { ApiClient, subscribeServerReachability } from '../services/api.client';
+import { ApiClient } from '../services/api.client';
 import {
   registerNotificationTapListener,
   syncScheduleReminders,
@@ -77,7 +76,6 @@ export const ChatPage: React.FC = () => {
   const [settingsInitialSection, setSettingsInitialSection] = useState<
     'ai-models' | 'voice-speech' | 'variables' | 'developer-tools' | 'memory' | 'general'
   >('ai-models');
-  const [serverUnreachable, setServerUnreachable] = useState(false);
 
   useEffect(() => {
     const handleOpenSettings = (ev: Event) => {
@@ -205,23 +203,7 @@ export const ChatPage: React.FC = () => {
     }
   }, [activeTab, currentArtifact]);
 
-  // Subscribe to reachability status only when a backend request actually fails (no automatic health/wake-up pings)
-  useEffect(() => {
-    const unsub = subscribeServerReachability(setServerUnreachable);
-    return () => {
-      unsub();
-    };
-  }, []);
 
-  const handleRetryServer = useCallback(async () => {
-    const ok = await ApiClient.checkServerReachability();
-    if (ok) {
-      showToast('Connected to server', 'success');
-    } else {
-      showToast('Cannot reach server', 'error');
-    }
-    return ok;
-  }, []);
 
   // Open the target conversation when user taps a background reply notification
   useEffect(() => {
@@ -315,7 +297,7 @@ export const ChatPage: React.FC = () => {
     },
   ]);
 
-  // Schedule State (persisted locally + synced with native/web reminders)
+  // Schedule State (persisted locally in IndexedDB + synced with native/web reminders)
   const [schedules, setSchedules] = useState<ScheduleItem[]>(() => {
     const defaultSchedules: ScheduleItem[] = [
       {
@@ -346,15 +328,6 @@ export const ChatPage: React.FC = () => {
     }
     return defaultSchedules;
   });
-
-  useEffect(() => {
-    try {
-      safeStorage.setItem('jexa_schedules_v1', JSON.stringify(schedules));
-    } catch {
-      // ignore storage errors
-    }
-    void syncScheduleReminders(schedules);
-  }, [schedules]);
 
   // Plugins State
   const [plugins, setPlugins] = useState<PluginItem[]>([
@@ -399,6 +372,61 @@ export const ChatPage: React.FC = () => {
       enabled: true,
     },
   ]);
+
+  const workspaceHydratedRef = useRef(false);
+
+  useEffect(() => {
+    let mounted = true;
+    void Promise.all([
+      localChatDb.getWorkspaceItem<Project[]>('projects'),
+      localChatDb.getWorkspaceItem<ImageItem[]>('images'),
+      localChatDb.getWorkspaceItem<ScheduleItem[]>('schedules'),
+      localChatDb.getWorkspaceItem<PluginItem[]>('plugins'),
+    ])
+      .then(([dbProjects, dbImages, dbSchedules, dbPlugins]) => {
+        if (!mounted) return;
+        if (Array.isArray(dbProjects)) setProjects(dbProjects);
+        if (Array.isArray(dbImages)) setImages(dbImages);
+        if (Array.isArray(dbSchedules)) setSchedules(dbSchedules);
+        if (Array.isArray(dbPlugins)) setPlugins(dbPlugins);
+      })
+      .finally(() => {
+        if (mounted) workspaceHydratedRef.current = true;
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (workspaceHydratedRef.current) {
+      void localChatDb.setWorkspaceItem('projects', projects);
+    }
+  }, [projects]);
+
+  useEffect(() => {
+    if (workspaceHydratedRef.current) {
+      void localChatDb.setWorkspaceItem('images', images);
+    }
+  }, [images]);
+
+  useEffect(() => {
+    try {
+      safeStorage.setItem('jexa_schedules_v1', JSON.stringify(schedules));
+    } catch {
+      // ignore storage errors
+    }
+    if (workspaceHydratedRef.current) {
+      void localChatDb.setWorkspaceItem('schedules', schedules);
+    }
+    void syncScheduleReminders(schedules);
+  }, [schedules]);
+
+  useEffect(() => {
+    if (workspaceHydratedRef.current) {
+      void localChatDb.setWorkspaceItem('plugins', plugins);
+    }
+  }, [plugins]);
 
   // Live Voice Mode hook with real bidirectional Gemini Live API and conversation sync
   const liveVoice = useLiveVoice({
@@ -839,12 +867,6 @@ export const ChatPage: React.FC = () => {
 
             {/* Subtle PWA In-App Install Banner (Dismissible, automatically hidden in native mode) */}
             <PWAInstallBanner />
-
-            {/* Clear unreachable server banner with Retry button */}
-            <ServerUnreachableBanner
-              visible={serverUnreachable}
-              onRetry={handleRetryServer}
-            />
 
             {/* Main Conversation Feed (only this area scrolls; bottom padding tracks composer height) */}
             <main className="flex-1 flex flex-col min-h-0 overflow-hidden relative">

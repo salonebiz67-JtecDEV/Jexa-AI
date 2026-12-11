@@ -193,7 +193,7 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
               <div className="bg-white/[0.03] p-1.5 rounded border border-white/[0.04]">
                 <span className="text-slate-500 block text-[9px]">Transport / IO</span>
                 <span className="text-teal-400 font-semibold">
-                  {debugStats.transport === 'backend_ws' ? 'WS Bridge' : 'Direct'} · {debugStats.inputAudioStatus}
+                  Direct · {debugStats.inputAudioStatus}
                 </span>
               </div>
               <div className="bg-white/[0.03] p-1.5 rounded border border-white/[0.04]">

@@ -380,6 +380,27 @@ export function mergeServerBrainProfileSafely(
   return merged;
 }
 
+export function hydrateModelSelection(
+  stored?: Partial<AuthoritativeModelSelection> | null
+): AuthoritativeModelSelection {
+  if (!stored || typeof stored !== 'object') {
+    return getModelSelection();
+  }
+  const hydrated: AuthoritativeModelSelection = {
+    primaryChatModel: sanitizeStoredModel(stored.primaryChatModel ?? '', 'chat'),
+    backupChatModel: sanitizeStoredModel(stored.backupChatModel ?? '', 'backup'),
+    backupEnabled: parseBool(stored.backupEnabled, false),
+    voiceTtsModel: sanitizeStoredModel(stored.voiceTtsModel ?? '', 'tts'),
+    liveVoiceModel: sanitizeStoredModel(stored.liveVoiceModel ?? '', 'live'),
+    voicePersona: normalizePersona(stored.voicePersona),
+    updatedAt:
+      typeof stored.updatedAt === 'string' && stored.updatedAt.trim() ? stored.updatedAt : null,
+  };
+  persistSelectionState(hydrated);
+  notifySubscribers(hydrated);
+  return hydrated;
+}
+
 export function subscribeModelSelection(
   listener: (state: AuthoritativeModelSelection) => void
 ): () => void {
